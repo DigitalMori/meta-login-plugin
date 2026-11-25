@@ -1,0 +1,200 @@
+                // Meta Login plugin: "Continue with Facebook" button and the steps after Facebook's redirect.
+                (function zenshopMetaLogin() {
+                    const API = '/api/v1/plugins/meta_login';
+                    const T = {
+                        cta: {{ _('Continue with Facebook') | tojson }},
+                        signedIn: {{ _('Signed in with Facebook.') | tojson }},
+                        cancelled: {{ _('Facebook sign-in cancelled.') | tojson }},
+                        expired: {{ _('The Facebook sign-in expired. Please try again.') | tojson }},
+                        failed: {{ _('Facebook sign-in failed. Please try again or use your email and password.') | tojson }},
+                        refused: {{ _('This account cannot sign in with Facebook. Use your email and password.') | tojson }},
+                        signupDisabled: {{ _('No account uses this Facebook email. Please register first.') | tojson }},
+                        emailTitle: {{ _('Email address needed') | tojson }},
+                        emailText: {{ _('To sign in with Facebook we need your email address. Please allow it on the next screen.') | tojson }},
+                        retry: {{ _('Try again') | tojson }},
+                        cancel: {{ _('Cancel') | tojson }},
+                        linkTitle: {{ _('Link your Facebook account') | tojson }},
+                        linkText: {{ _('An account with this email already exists. Enter its password to link Facebook to it.') | tojson }},
+                        password: {{ _('Password') | tojson }},
+                        link: {{ _('Link and sign in') | tojson }},
+                        wrongPassword: {{ _('Wrong password.') | tojson }},
+                        tooMany: {{ _('Too many attempts. Please wait a minute.') | tojson }},
+                        twoFaTitle: {{ _('Two-factor authentication') | tojson }},
+                        twoFaText: {{ _('Enter the code from your authenticator app or a recovery code.') | tojson }},
+                        code: {{ _('Code') | tojson }},
+                        verify: {{ _('Verify') | tojson }},
+                        invalidCode: {{ _('Invalid code.') | tojson }},
+                        passwordChange: {{ _('You must choose a new password: please sign in with your email and password.') | tojson }},
+                    };
+
+                    function toast(message, ok) {
+                        if (typeof showStorefrontToast === 'function') showStorefrontToast(message, ok);
+                    }
+
+                    function startUrl(rerequest) {
+                        const params = new URLSearchParams({ next: window.location.pathname + window.location.search });
+                        if (rerequest) params.set('rerequest', 'true');
+                        return API + '/start?' + params.toString();
+                    }
+
+                    function el(tag, styles, text) {
+                        const node = document.createElement(tag);
+                        if (styles) Object.assign(node.style, styles);
+                        if (text) node.textContent = text;
+                        return node;
+                    }
+
+                    // Small modal built with DOM APIs only (no innerHTML: server messages are shown as text).
+                    function dialog(opts) {
+                        const overlay = el('div', { position: 'fixed', inset: '0', background: 'rgba(2,6,23,0.7)', zIndex: '10000', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' });
+                        const card = el('form', { background: '#0f172a', color: '#e2e8f0', borderRadius: '12px', padding: '20px', width: '100%', maxWidth: '380px', border: '1px solid rgba(255,255,255,0.1)', fontFamily: 'inherit' });
+                        card.setAttribute('role', 'dialog');
+                        card.setAttribute('aria-modal', 'true');
+                        card.appendChild(el('h2', { fontSize: '16px', fontWeight: '700', margin: '0 0 8px' }, opts.title));
+                        card.appendChild(el('p', { fontSize: '13px', color: '#94a3b8', margin: '0 0 14px' }, opts.text));
+                        let input = null;
+                        if (opts.inputType) {
+                            input = el('input', { width: '100%', padding: '10px 12px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.15)', background: '#020617', color: '#f8fafc', fontSize: '14px', boxSizing: 'border-box' });
+                            input.type = opts.inputType;
+                            input.required = true;
+                            input.setAttribute('aria-label', opts.inputLabel);
+                            input.placeholder = opts.inputLabel;
+                            if (opts.autocomplete) input.autocomplete = opts.autocomplete;
+                            card.appendChild(input);
+                        }
+                        const error = el('p', { color: '#f87171', fontSize: '12px', minHeight: '16px', margin: '8px 0' });
+                        error.setAttribute('role', 'alert');
+                        card.appendChild(error);
+                        const row = el('div', { display: 'flex', gap: '8px', justifyContent: 'flex-end' });
+                        const cancel = el('button', { padding: '8px 14px', borderRadius: '8px', background: 'transparent', color: '#94a3b8', border: '1px solid rgba(255,255,255,0.15)', cursor: 'pointer' }, T.cancel);
+                        cancel.type = 'button';
+                        const submit = el('button', { padding: '8px 14px', borderRadius: '8px', background: '#1877F2', color: '#fff', border: '0', fontWeight: '600', cursor: 'pointer' }, opts.submitLabel);
+                        submit.type = 'submit';
+                        row.appendChild(cancel);
+                        row.appendChild(submit);
+                        card.appendChild(row);
+                        overlay.appendChild(card);
+                        const close = () => overlay.remove();
+                        cancel.addEventListener('click', close);
+                        card.addEventListener('submit', async (event) => {
+                            event.preventDefault();
+                            submit.disabled = true;
+                            error.textContent = '';
+                            try {
+                                const message = await opts.onSubmit(input ? input.value : null, close);
+                                if (message) error.textContent = message;
+                            } finally {
+                                submit.disabled = false;
+                            }
+                        });
+                        document.body.appendChild(overlay);
+                        (input || submit).focus();
+                    }
+
+                    async function postJson(url, body) {
+                        const response = await fetch(url, {
+                            method: 'POST',
+                            credentials: 'same-origin',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(body),
+                        });
+                        let data = {};
+                        try { data = await response.json(); } catch (e) { data = {}; }
+                        return { response, data };
+                    }
+
+                    function finish(nextPath) {
+                        toast(T.signedIn, true);
+                        window.location.assign(nextPath || (window.location.pathname + window.location.search));
+                    }
+
+                    function askTwoFactor(preAuthToken, nextPath) {
+                        if (!preAuthToken) { toast(T.failed, false); return; }
+                        dialog({
+                            title: T.twoFaTitle, text: T.twoFaText, inputType: 'text', inputLabel: T.code,
+                            autocomplete: 'one-time-code', submitLabel: T.verify,
+                            onSubmit: async (code, close) => {
+                                const { response } = await postJson('/api/v1/auth/2fa/verify-login', { pre_auth_token: preAuthToken, code: String(code || '').trim() });
+                                if (response.status === 429) return T.tooMany;
+                                if (!response.ok) return T.invalidCode;
+                                close();
+                                finish(nextPath);
+                                return null;
+                            },
+                        });
+                    }
+
+                    function askPasswordToLink() {
+                        dialog({
+                            title: T.linkTitle, text: T.linkText, inputType: 'password', inputLabel: T.password,
+                            autocomplete: 'current-password', submitLabel: T.link,
+                            onSubmit: async (password, close) => {
+                                const { response, data } = await postJson(API + '/link', { password: password || '' });
+                                if (response.status === 429) return T.tooMany;
+                                if (response.status === 400) { close(); toast(T.expired, false); return null; }
+                                if (response.status === 401) return T.wrongPassword;
+                                if (!response.ok) { close(); toast(T.refused, false); return null; }
+                                close();
+                                if (data.status === 'session') finish(data.next);
+                                else if (data.status === 'two_factor') askTwoFactor(data.pre_auth_token, data.next);
+                                else if (data.status === 'password_change') { toast(T.passwordChange, false); window.location.assign('/login'); }
+                                else toast(T.refused, false);
+                                return null;
+                            },
+                        });
+                    }
+
+                    function handleOutcome() {
+                        const hash = window.location.hash || '';
+                        if (hash.indexOf('#meta_login=') !== 0) return;
+                        const params = new URLSearchParams(hash.slice(1));
+                        window.history.replaceState(null, document.title, window.location.pathname + window.location.search);
+                        const reason = params.get('reason');
+                        switch (params.get('meta_login')) {
+                            case 'session': toast(T.signedIn, true); break;
+                            case 'two_factor': askTwoFactor(params.get('pre_auth')); break;
+                            case 'link_required': askPasswordToLink(); break;
+                            case 'email_required':
+                                dialog({ title: T.emailTitle, text: T.emailText, submitLabel: T.retry,
+                                    onSubmit: async () => { window.location.assign(startUrl(true)); return null; } });
+                                break;
+                            case 'password_change': toast(T.passwordChange, false); break;
+                            case 'cancelled': toast(T.cancelled, false); break;
+                            case 'refused': toast(reason === 'signup_disabled' ? T.signupDisabled : T.refused, false); break;
+                            default: toast(reason === 'expired' ? T.expired : T.failed, false);
+                        }
+                    }
+
+                    function mountButtons() {
+                        fetch(API + '/config', { credentials: 'same-origin' })
+                            .then((r) => (r.ok ? r.json() : null))
+                            .then((config) => {
+                                if (!config || !config.enabled) return;
+                                document.querySelectorAll('[data-zenshop-meta-login]').forEach((a) => a.setAttribute('href', startUrl(false)));
+                                document.querySelectorAll('.zenshop-auth-login').forEach((loginEl) => {
+                                    if (!loginEl.parentElement || loginEl.dataset.metaLoginMounted) return;
+                                    loginEl.dataset.metaLoginMounted = '1';
+                                    const button = el('a', { display: 'inline-flex', alignItems: 'center', gap: '6px', marginLeft: '8px', padding: '6px 10px', borderRadius: '6px', background: '#1877F2', color: '#fff', fontSize: '12px', fontWeight: '600', textDecoration: 'none' });
+                                    button.href = startUrl(false);
+                                    button.setAttribute('aria-label', T.cta);
+                                    const icon = el('i');
+                                    icon.className = 'ti ti-brand-facebook';
+                                    button.appendChild(icon);
+                                    button.appendChild(el('span', null, T.cta));
+                                    loginEl.parentElement.insertBefore(button, loginEl.nextSibling);
+                                    // The header widget hides the login link once signed in: follow it.
+                                    const sync = () => { button.style.display = (loginEl.style.display === 'none' || loginEl.hidden) ? 'none' : 'inline-flex'; };
+                                    sync();
+                                    new MutationObserver(sync).observe(loginEl, { attributes: true, attributeFilter: ['style', 'hidden', 'class'] });
+                                });
+                            })
+                            .catch(() => {});
+                    }
+
+                    function run() {
+                        handleOutcome();
+                        mountButtons();
+                    }
+                    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run);
+                    else run();
+                })();

@@ -1,0 +1,30 @@
+{# Meta Login: "Continue with Facebook" on the /login page (core hook "storefront_login"). Shown only once
+   the plugin confirms it is configured. #}
+<div id="metaLoginHook" class="hidden">
+    <div class="flex items-center gap-3 my-1">
+        <span class="flex-1 h-px bg-white/10"></span>
+        <span class="text-[11px] uppercase tracking-wider text-slate-500">{{ _('or') }}</span>
+        <span class="flex-1 h-px bg-white/10"></span>
+    </div>
+    <a id="metaLoginButton" data-zenshop-meta-login href="/api/v1/plugins/meta_login/start"
+       class="w-full py-2.5 bg-[#1877F2] hover:bg-[#166FE5] text-white font-semibold text-xs rounded-md flex items-center justify-center gap-2 no-underline transition-colors">
+        <i class="ti ti-brand-facebook text-base"></i>
+        <span>{{ _('Continue with Facebook') }}</span>
+    </a>
+</div>
+<script nonce="{{ script_nonce() }}">
+    (function metaLoginHook() {
+        const hook = document.getElementById('metaLoginHook');
+        const button = document.getElementById('metaLoginButton');
+        if (!hook || !button) return;
+        // The server keeps only same-site storefront paths and falls back to the home page.
+        const next = new URLSearchParams(window.location.search).get('next');
+        const params = new URLSearchParams();
+        if (next) params.set('next', next);
+        button.href = '/api/v1/plugins/meta_login/start' + (params.toString() ? '?' + params.toString() : '');
+        fetch('/api/v1/plugins/meta_login/config', { credentials: 'same-origin' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((config) => { if (config && config.enabled) hook.classList.remove('hidden'); })
+            .catch(() => {});
+    })();
+</script>

@@ -1,0 +1,117 @@
+"""The only module of the plugin that touches ZenShop internals (accounts, sessions, cookies).
+
+Everything else depends on the small interfaces implemented here, so a change in the core only
+has to be followed in this file (and is caught by its tests).
+"""
+
+import secrets
+from typing import Any, Optional
+
+from fastapi import Depends, Response
+from sqlalchemy.orm import Session
+
+from app.core.collaborators import get_event_bus, get_password_hasher, get_token_service
+from app.core.config import settings
+from app.core.roles import CUSTOMER_ROLE, is_customer
+from app.core.session_cookies import CUSTOMER_TOKEN_COOKIE
+from app.core.utils import display_name_of, generate_avatar_base64
+from app.db.models import UserORM
+from app.repositories.user import UserRepository
+from app.routes.auth import get_auth_controller
+from app.schemas.auth import LoginRequest, TokenResponse
+from app.services.auth.accounts import role_name_of
+from app.services.auth.email_verification import mark_verified
+from app.services.auth.tokens import SessionTokenIssuer
+from app.plugins.meta_login.account_linker import FacebookProfile
+
+STOREFRONT_PORTAL = "storefront"
+USER_REGISTERED_EVENT = "user.registered"
+
+
+class CoreAccountDirectory:
+    """Reads and creates customer accounts (implements ``IAccountDirectory``)."""
+
+    def __init__(self, session: Session, hasher: Any = None, events: Any = None):
+        self._users = UserRepository(session)
+        self._session = session
+        self._hasher = hasher or get_password_hasher()
+        self._events = events or get_event_bus()
+
+    def get(self, user_id: int) -> Any:
+        return self._users.get(user_id)
+
+    def find_by_email(self, email: str) -> Any:
+        return self._users.find_by_email(email)
+
+    def is_active_customer(self, user: Any) -> bool:
+        return bool(getattr(user, "is_active", False)) and is_customer(role_name_of(user))
+
+    def create_customer(self, profile: FacebookProfile) -> Any:
+        """New customer from a Facebook profile: email already confirmed by Facebook, unusable random password
+        (the customer can set one with "forgot password")."""
+        role = self._users.get_role_by_name(CUSTOMER_ROLE)
+        first_name = (profile.first_name or "")[:100] or None
+        last_name = (profile.last_name or "")[:100] or None
+        user = UserORM(
+            email=profile.normalized_email,
+            password=self._hasher.hash(secrets.token_urlsafe(48)),
+            first_name=first_name,
+            last_name=last_name,
+            role_id=role.id if role else None,
+            propic=generate_avatar_base64(f"{first_name or ''} {last_name or ''}".strip() or profile.normalized_email),
+            is_active=True,
+        )
+        mark_verified(user)
+        self._session.add(user)
+        self._session.flush()
+        return user
+
+    def announce_registration(self, user: Any) -> None:
+        """Welcome email and other ``user.registered`` subscribers (call after the commit)."""
+        self._events.publish(
+            USER_REGISTERED_EVENT, user_id=user.id, name=display_name_of(user), email=user.email, verify_token=None,
+        )
+
+
+class CoreSessionStarter:
+    """Starts a storefront session for an account, honouring 2FA and forced password changes."""
+
+    def __init__(self, issuer: Optional[SessionTokenIssuer] = None):
+        self._issuer = issuer or SessionTokenIssuer(get_token_service())
+
+    def start(self, user: Any) -> TokenResponse:
+        if getattr(user, "is_2fa_enabled", False):
+            return self._issuer.pre_auth(user, STOREFRONT_PORTAL, remember_me=False)
+        return self._issuer.authenticated(user, remember_me=False)
+
+
+def set_customer_session_cookie(response: Response, token: TokenResponse) -> None:
+    """Same cookie as the storefront password login."""
+    if not token.access_token:
+        return
+    response.set_cookie(
+        key=CUSTOMER_TOKEN_COOKIE,
+        value=token.access_token,
+        max_age=token.expires_in or settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        path="/",
+        samesite="lax",
+        httponly=True,
+        secure=settings.is_cookie_secure,
+    )
+
+
+def get_password_confirmer(auth_controller: Any = Depends(get_auth_controller)) -> "CorePasswordConfirmer":
+    """FastAPI dependency: the password check backed by the core AuthController."""
+    return CorePasswordConfirmer(auth_controller)
+
+
+class CorePasswordConfirmer:
+    """Checks the customer's password through the core login (throttling, lock-out, 2FA all included)."""
+
+    def __init__(self, auth_controller: Any):
+        self._auth = auth_controller
+
+    def confirm(self, email: str, password: str, client_ip: Optional[str]) -> TokenResponse:
+        """TokenResponse of a successful password check; raises the core auth errors otherwise."""
+        payload = LoginRequest(email=email, password=password, remember_me=False, portal=STOREFRONT_PORTAL)
+        return self._auth.login(payload=payload, client_ip=client_ip)
