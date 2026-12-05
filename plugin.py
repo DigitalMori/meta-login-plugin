@@ -29,7 +29,7 @@ class MetaLoginPlugin(BasePlugin):
 
     id = "meta_login"
     name = "Meta Login (Facebook)"
-    version = "1.0.0"
+    version = "1.1.0"
     description = "Lets customers sign in or sign up with their Facebook account."
     author = "ZenShop Team"
 

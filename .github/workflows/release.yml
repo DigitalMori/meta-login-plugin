@@ -1,0 +1,134 @@
+# Release for the ZenShop Workshop (signature format 4: the Workshop imports a tag of this public repository).
+#
+# Every push to main reads `version` in plugin.py. When tag vX.Y.Z does not exist yet, it runs the plugin
+# tests against the ZenShop core, then creates the tag and the GitHub release "meta_login X.Y.Z" on the pushed
+# commit. Otherwise it does nothing. Versions are immutable on the Workshop: to release, bump `version`
+# in plugin.py and push.
+#
+# After the release: ZenShop Workshop > Dashboard > Import tag vX.Y.Z. The Workshop pins the tag to its
+# commit, packages the repository, and countersigns it once an administrator approves it. There is no
+# author key and nothing is signed here.
+#
+# Required secret ZENSHOP_CORE_TOKEN: a fine-grained token with read-only access (Contents: read) to the
+# private DigitalMori/ZenShop repository, needed to run the tests. Without it the workflow fails and
+# nothing is released.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  PLUGIN_PACKAGE: meta_login  # folder name under app/plugins/ and Workshop plugin id
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Is this version already released?
+        id: version
+        run: |
+          version=$(sed -n 's/^ *version = "\(.*\)"/\1/p' plugin.py | head -1)
+          plugin_id=$(sed -n 's/^ *id = "\(.*\)"/\1/p' plugin.py | head -1)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=plugin.py::version '$version' is not X.Y.Z"
+            exit 1
+          fi
+          if [ "$plugin_id" != "$PLUGIN_PACKAGE" ]; then
+            echo "::error file=plugin.py::plugin id '$plugin_id' does not match PLUGIN_PACKAGE '$PLUGIN_PACKAGE'"
+            exit 1
+          fi
+          if [ ! -f LICENSE ]; then
+            echo "::error::the Workshop only publishes repositories with a licence GitHub recognises (LICENSE missing)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "v$version already exists: nothing to release (bump the version in plugin.py)."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "v$version not released yet: releasing."
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DB_TYPE: sqlite
+      ENVIRONMENT: test
+      SECRET_KEY: ci-only-secret-key-0000000000000000000000000000000000000000
+      HAS_CORE_TOKEN: ${{ secrets.ZENSHOP_CORE_TOKEN != '' }}
+    steps:
+      - name: Core access
+        if: env.HAS_CORE_TOKEN != 'true'
+        run: |
+          echo "::error::ZENSHOP_CORE_TOKEN is not set: the plugin cannot be tested, so it is not released."
+          exit 1
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: plugin
+          persist-credentials: false
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: DigitalMori/ZenShop
+          ref: main
+          token: ${{ secrets.ZENSHOP_CORE_TOKEN }}
+          path: core
+          persist-credentials: false
+
+      - uses: actions/setup-python@8d9ed9ac5c53483de85588cdf95a591a75ab9f55 # v5.5.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: core/requirements.txt
+
+      - name: Install the core and this plugin
+        run: |
+          pip install -r core/requirements.txt
+          reqs="plugin/requirements.txt"
+          if [ -f "$reqs" ]; then pip install -r "$reqs"; fi
+          # The core loads plugins only from inside app/plugins (it refuses symlinks pointing outside).
+          mkdir -p "core/app/plugins/$PLUGIN_PACKAGE"
+          rsync -a --exclude .git --exclude .github --exclude tests plugin/ "core/app/plugins/$PLUGIN_PACKAGE/"
+
+      - name: Run the plugin tests with the core fixtures
+        working-directory: core
+        run: python -m pytest -q -p tests.conftest ../plugin/tests
+
+  release:
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=$(printf '%s plugin for ZenShop, version %s.\n\nInstall it from the ZenShop Workshop: the store verifies the Workshop signature before installing it. Licensed under AGPL-3.0.' \
+            "$PLUGIN_PACKAGE" "$VERSION")
+          gh release create "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$PLUGIN_PACKAGE $VERSION" \
+            --notes "$notes"
