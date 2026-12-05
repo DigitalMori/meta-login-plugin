@@ -1,11 +1,12 @@
 """Persistence of linked identities and deletion requests (no commits: the caller owns the transaction)."""
 
-from typing import Optional
+from datetime import datetime
+from typing import List, Optional
 
 from sqlalchemy.orm import Session
 
 from app.core.utils import utc_now
-from app.plugins.meta_login.models import MetaDeletionRequestORM, MetaLoginIdentityORM
+from app.plugins.meta_login.models import MetaDeletionRequestORM, MetaLoginIdentityORM, MetaLoginPendingProfileORM
 
 
 class MetaIdentityRepository:
@@ -29,11 +30,33 @@ class MetaIdentityRepository:
         if row:
             row.last_login_at = utc_now()
 
+    def unlink_user(self, user_id: int) -> None:
+        self._session.query(MetaLoginIdentityORM).filter_by(user_id=user_id).delete(synchronize_session=False)
+
     def unlink(self, facebook_id: str) -> bool:
         deleted = self._session.query(MetaLoginIdentityORM).filter_by(facebook_id=str(facebook_id)).delete(
             synchronize_session=False
         )
         return bool(deleted)
+
+
+class MetaPendingProfileRepository:
+    def __init__(self, session: Session):
+        self._session = session
+
+    def is_pending(self, user_id: int) -> bool:
+        return self._session.query(MetaLoginPendingProfileORM).filter_by(user_id=user_id).first() is not None
+
+    def created_before(self, cutoff: datetime) -> List[int]:
+        rows = self._session.query(MetaLoginPendingProfileORM.user_id).filter(MetaLoginPendingProfileORM.created_at < cutoff)
+        return [int(row.user_id) for row in rows]
+
+    def add(self, user_id: int) -> None:
+        self._session.add(MetaLoginPendingProfileORM(user_id=user_id))
+        self._session.flush()
+
+    def clear(self, user_id: int) -> None:
+        self._session.query(MetaLoginPendingProfileORM).filter_by(user_id=user_id).delete(synchronize_session=False)
 
 
 class MetaDeletionRequestRepository:

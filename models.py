@@ -18,6 +18,19 @@ class MetaLoginIdentityORM(Base):
     last_login_at = Column(DateTime, nullable=True)
 
 
+class MetaLoginPendingProfileORM(Base):
+    """A customer created through Facebook who stays disabled until the missing data is provided.
+
+    It tells these accounts apart from the ones disabled by the staff, which must never be re-enabled here.
+    """
+
+    __tablename__ = "meta_login_pending_profiles"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now)
+
+
 class MetaDeletionRequestORM(Base):
     """A data deletion request received from Meta. Keeps only a hash of the Facebook id."""
 

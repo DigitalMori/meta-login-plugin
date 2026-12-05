@@ -24,6 +24,17 @@
                         code: {{ _('Code') | tojson }},
                         verify: {{ _('Verify') | tojson }},
                         invalidCode: {{ _('Invalid code.') | tojson }},
+                        profileTitle: {{ _('Complete your account') | tojson }},
+                        profileText: {{ _('Your account stays inactive until you enter the missing data.') | tojson }},
+                        firstName: {{ _('First name') | tojson }},
+                        lastName: {{ _('Last name') | tojson }},
+                        taxCountry: {{ _('Country that issued the fiscal code') | tojson }},
+                        taxId: {{ _('Fiscal code') | tojson }},
+                        phone: {{ _('Phone (optional)') | tojson }},
+                        newPassword: {{ _('Password (optional)') | tojson }},
+                        activate: {{ _('Activate account') | tojson }},
+                        inactive: {{ _('Your account is not active yet: sign in with Facebook again to complete it.') | tojson }},
+                        invalidData: {{ _('Check the data you entered.') | tojson }},
                         passwordChange: {{ _('You must choose a new password: please sign in with your email and password.') | tojson }},
                     };
 
@@ -47,21 +58,32 @@
                     // Small modal built with DOM APIs only (no innerHTML: server messages are shown as text).
                     function dialog(opts) {
                         const overlay = el('div', { position: 'fixed', inset: '0', background: 'rgba(2,6,23,0.7)', zIndex: '10000', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' });
-                        const card = el('form', { background: '#0f172a', color: '#e2e8f0', borderRadius: '12px', padding: '20px', width: '100%', maxWidth: '380px', border: '1px solid rgba(255,255,255,0.1)', fontFamily: 'inherit' });
+                        const card = el('form', { background: '#0f172a', color: '#e2e8f0', borderRadius: '12px', padding: '20px', width: '100%', maxWidth: '380px', maxHeight: '100%', overflowY: 'auto', border: '1px solid rgba(255,255,255,0.1)', fontFamily: 'inherit' });
                         card.setAttribute('role', 'dialog');
                         card.setAttribute('aria-modal', 'true');
                         card.appendChild(el('h2', { fontSize: '16px', fontWeight: '700', margin: '0 0 8px' }, opts.title));
                         card.appendChild(el('p', { fontSize: '13px', color: '#94a3b8', margin: '0 0 14px' }, opts.text));
-                        let input = null;
-                        if (opts.inputType) {
-                            input = el('input', { width: '100%', padding: '10px 12px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.15)', background: '#020617', color: '#f8fafc', fontSize: '14px', boxSizing: 'border-box' });
-                            input.type = opts.inputType;
-                            input.required = true;
-                            input.setAttribute('aria-label', opts.inputLabel);
-                            input.placeholder = opts.inputLabel;
-                            if (opts.autocomplete) input.autocomplete = opts.autocomplete;
-                            card.appendChild(input);
-                        }
+                        const fields = opts.fields || (opts.inputType ? [{ type: opts.inputType, label: opts.inputLabel, autocomplete: opts.autocomplete, required: true }] : []);
+                        const inputs = fields.map((field) => {
+                            const control = el(field.options ? 'select' : 'input', { width: '100%', padding: '10px 12px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.15)', background: '#020617', color: '#f8fafc', fontSize: '14px', boxSizing: 'border-box', marginTop: '8px' });
+                            if (field.options) {
+                                field.options.forEach((option) => {
+                                    const item = el('option', null, option.name);
+                                    item.value = option.code;
+                                    control.appendChild(item);
+                                });
+                            } else {
+                                control.type = field.type || 'text';
+                                control.placeholder = field.label;
+                            }
+                            control.required = !!field.required;
+                            control.setAttribute('aria-label', field.label);
+                            if (field.autocomplete) control.autocomplete = field.autocomplete;
+                            if (field.maxLength) control.maxLength = field.maxLength;
+                            if (field.value) control.value = field.value;
+                            card.appendChild(control);
+                            return control;
+                        });
                         const error = el('p', { color: '#f87171', fontSize: '12px', minHeight: '16px', margin: '8px 0' });
                         error.setAttribute('role', 'alert');
                         card.appendChild(error);
@@ -75,20 +97,23 @@
                         card.appendChild(row);
                         overlay.appendChild(card);
                         const close = () => overlay.remove();
-                        cancel.addEventListener('click', close);
+                        cancel.addEventListener('click', () => { close(); if (opts.onCancel) opts.onCancel(); });
                         card.addEventListener('submit', async (event) => {
                             event.preventDefault();
                             submit.disabled = true;
                             error.textContent = '';
                             try {
-                                const message = await opts.onSubmit(input ? input.value : null, close);
+                                const value = opts.fields
+                                    ? Object.fromEntries(fields.map((field, index) => [field.name, inputs[index].value]))
+                                    : (inputs.length ? inputs[0].value : null);
+                                const message = await opts.onSubmit(value, close);
                                 if (message) error.textContent = message;
                             } finally {
                                 submit.disabled = false;
                             }
                         });
                         document.body.appendChild(overlay);
-                        (input || submit).focus();
+                        (inputs[0] || submit).focus();
                     }
 
                     async function postJson(url, body) {
@@ -144,6 +169,35 @@
                         });
                     }
 
+                    async function askProfile() {
+                        const response = await fetch(API + '/profile', { credentials: 'same-origin' });
+                        if (!response.ok) { toast(T.expired, false); return; }
+                        const form = await response.json();
+                        const countries = form.tax_countries.slice().sort((a, b) => (b.code === form.default_tax_country) - (a.code === form.default_tax_country));
+                        dialog({
+                            title: T.profileTitle, text: T.profileText, submitLabel: T.activate,
+                            fields: [
+                                { name: 'first_name', label: T.firstName, value: form.first_name, required: true, maxLength: 100, autocomplete: 'given-name' },
+                                { name: 'last_name', label: T.lastName, value: form.last_name, required: true, maxLength: 100, autocomplete: 'family-name' },
+                                { name: 'tax_country', label: T.taxCountry, options: countries },
+                                { name: 'tax_id', label: T.taxId, required: true, maxLength: 32 },
+                                { name: 'phone', label: T.phone, type: 'tel', maxLength: 50, autocomplete: 'tel' },
+                                { name: 'password', label: T.newPassword, type: 'password', maxLength: 64, autocomplete: 'new-password' },
+                            ],
+                            onCancel: () => toast(T.inactive, false),
+                            onSubmit: async (values, close) => {
+                                const { response, data } = await postJson(API + '/profile', values);
+                                if (response.status === 429) return T.tooMany;
+                                if (response.status === 410) { close(); toast(T.expired, false); return null; }
+                                if (!response.ok) return typeof data.detail === 'string' ? data.detail : T.invalidData;
+                                close();
+                                if (data.status === 'session') finish(data.next);
+                                else toast(T.failed, false);
+                                return null;
+                            },
+                        });
+                    }
+
                     function handleOutcome() {
                         const hash = window.location.hash || '';
                         if (hash.indexOf('#meta_login=') !== 0) return;
@@ -154,6 +208,7 @@
                             case 'session': toast(T.signedIn, true); break;
                             case 'two_factor': askTwoFactor(params.get('pre_auth')); break;
                             case 'link_required': askPasswordToLink(); break;
+                            case 'profile_required': askProfile(); break;
                             case 'email_required':
                                 dialog({ title: T.emailTitle, text: T.emailText, submitLabel: T.retry,
                                     onSubmit: async () => { window.location.assign(startUrl(true)); return null; } });

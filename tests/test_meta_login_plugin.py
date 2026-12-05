@@ -30,7 +30,7 @@ from app.plugins.meta_login.config import (
     MetaLoginConfig,
 )
 from app.plugins.meta_login.graph_client import FacebookGraphClient, FacebookOAuthError
-from app.plugins.meta_login.models import MetaLoginIdentityORM
+from app.plugins.meta_login.models import MetaLoginIdentityORM, MetaLoginPendingProfileORM
 from app.plugins.meta_login.plugin import MetaLoginPlugin
 from app.plugins.meta_login.router import get_oauth_client
 from app.plugins.meta_login.signed_request import SignedRequestError, parse_signed_request
@@ -257,9 +257,28 @@ class _Accounts:
     def is_active_customer(self, user: Any) -> bool:
         return user.customer and user.active
 
+    def is_customer(self, user: Any) -> bool:
+        return user.customer
 
-def _resolve(profile: FacebookProfile, links=None, users=(), auto_create=True):
-    return AccountResolver(_Identities(links or {}), _Accounts(*users), auto_create=auto_create).resolve(profile)
+
+class _Pending:
+    def __init__(self, user_ids=()):
+        self.user_ids = set(user_ids)
+
+    def is_pending(self, user_id: int) -> bool:
+        return user_id in self.user_ids
+
+
+def _resolve(profile: FacebookProfile, links=None, users=(), auto_create=True, pending=()):
+    resolver = AccountResolver(_Identities(links or {}), _Accounts(*users), _Pending(pending), auto_create=auto_create)
+    return resolver.resolve(profile)
+
+
+@pytest.mark.parametrize("links", [{"fb-1": 1}, {}])
+def test_pending_account_goes_back_to_the_missing_data(links):
+    user = _User(1, "a@example.com", active=False)
+    result = _resolve(FacebookProfile("fb-1", "a@example.com"), links, [user], pending=[1])
+    assert result.kind is ResolutionKind.COMPLETE_PROFILE
 
 
 def test_linked_identity_signs_in():
@@ -394,7 +413,7 @@ def test_config_never_exposes_the_secret(configured):
     assert APP_SECRET not in json.dumps(body)
 
 
-def test_first_login_creates_a_verified_customer_and_signs_in(configured):
+def test_completed_signup_is_a_verified_customer_signed_in_without_duplicates(configured):
     email = _unique_email()
     facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
     _use_profile(FacebookProfile(facebook_id, email, "Ada", "Lovelace"))
@@ -403,8 +422,8 @@ def test_first_login_creates_a_verified_customer_and_signs_in(configured):
     response = _login_round_trip(http)
     assert response.status_code == 303
     assert response.headers["location"].startswith("/account#")
-    assert _fragment(response)["meta_login"] == "session"
-    assert CUSTOMER_TOKEN_COOKIE in response.cookies
+    assert _fragment(response)["meta_login"] == "profile_required"
+    assert http.post(f"{API}/profile", json=VALID_PROFILE).status_code == 200
 
     user_id = _linked_user_id(facebook_id)
     with TestingSessionLocal() as db:
@@ -553,3 +572,87 @@ def test_deauthorize_unlinks(configured):
     signed = make_signed_request({"algorithm": "HMAC-SHA256", "user_id": facebook_id})
     assert TestClient(app).post(f"{API}/deauthorize", data={"signed_request": signed}).json() == {"success": True}
     assert _linked_user_id(facebook_id) is None
+
+
+VALID_PROFILE = {"first_name": "Ada", "last_name": "Lovelace", "tax_country": "IT", "tax_id": "RSSMRA80A01H501U"}
+
+
+def _account(facebook_id: str):
+    user_id = _linked_user_id(facebook_id)
+    with TestingSessionLocal() as db:
+        user = db.get(UserORM, user_id)
+        pending = db.query(MetaLoginPendingProfileORM).filter_by(user_id=user_id).count()
+        return user.is_active, user.tax_id, pending
+
+
+def test_signup_stays_disabled_until_the_missing_data_is_provided(configured):
+    facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
+    _use_profile(FacebookProfile(facebook_id, _unique_email(), "Ada", None))
+
+    for _ in range(2):  # every login asks again
+        http = TestClient(app)
+        response = _login_round_trip(http)
+        assert _fragment(response) == {"meta_login": "profile_required"}
+        assert CUSTOMER_TOKEN_COOKIE not in response.cookies
+        assert _account(facebook_id) == (False, None, 1)
+
+    form = http.get(f"{API}/profile").json()
+    assert form["first_name"] == "Ada" and form["tax_countries"]
+    for invalid in ({"tax_id": ""}, {"tax_id": "WRONG"}, {"last_name": " "}, {"password": "weak"}):
+        assert http.post(f"{API}/profile", json={**VALID_PROFILE, **invalid}).status_code == 400
+    assert _account(facebook_id) == (False, None, 1)
+
+    done = http.post(f"{API}/profile", json={**VALID_PROFILE, "password": PASSWORD})
+    assert done.status_code == 200, done.text
+    assert done.json() == {"status": "session", "next": "/account"}
+    assert CUSTOMER_TOKEN_COOKIE in done.cookies
+    active, tax_id, pending = _account(facebook_id)
+    assert active and tax_id and tax_id != VALID_PROFILE["tax_id"] and pending == 0
+    assert _fragment(_login_round_trip(TestClient(app)))["meta_login"] == "session"
+
+
+def test_profile_without_a_pending_signup_is_rejected(configured):
+    http = TestClient(app)
+    assert http.get(f"{API}/profile").status_code == 410
+    assert http.post(f"{API}/profile", json=VALID_PROFILE).status_code == 410
+
+
+def test_pending_signup_survives_a_deauthorization(configured):
+    facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
+    _use_profile(FacebookProfile(facebook_id, _unique_email()))
+    http = TestClient(app)
+    _login_round_trip(http)
+    signed = make_signed_request({"algorithm": "HMAC-SHA256", "user_id": facebook_id})
+    http.post(f"{API}/deauthorize", data={"signed_request": signed})
+    assert http.post(f"{API}/profile", json=VALID_PROFILE).status_code == 410
+    assert _fragment(_login_round_trip(TestClient(app)))["meta_login"] == "profile_required"
+
+
+def test_stale_signups_are_deleted_after_the_retention_period(configured):
+    from datetime import timedelta
+    from app.core.utils import utc_now
+    from app.plugins.meta_login.jobs import purge_stale_signups
+
+    stale, recent, activated = (f"fb-{uuid.uuid4().hex[:8]}" for _ in range(3))
+    emails = {}
+    for facebook_id in (stale, recent, activated):
+        emails[facebook_id] = _unique_email()
+        _use_profile(FacebookProfile(facebook_id, emails[facebook_id]))
+        _login_round_trip(TestClient(app))
+    ids = {f: _linked_user_id(f) for f in emails}
+    with TestingSessionLocal() as db:
+        old = db.query(MetaLoginPendingProfileORM).filter(
+            MetaLoginPendingProfileORM.user_id.in_([ids[stale], ids[activated]]))
+        old.update({"created_at": utc_now() - timedelta(days=31)}, synchronize_session=False)
+        db.get(UserORM, ids[activated]).is_active = True
+        db.commit()
+
+    assert purge_stale_signups() == [ids[stale]]
+    with TestingSessionLocal() as db:
+        assert db.query(UserORM).filter_by(email=emails[stale]).count() == 0
+        assert db.get(UserORM, ids[recent]) is not None and db.get(UserORM, ids[activated]) is not None
+    assert _linked_user_id(stale) is None
+
+
+def test_plugin_declares_the_purge_job():
+    assert [job.name for job in MetaLoginPlugin().get_background_jobs()] == ["meta-login-stale-signups-purge"]

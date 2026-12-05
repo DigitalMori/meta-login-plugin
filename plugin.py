@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from app.core.i18n import N_
 from app.core.plugin_contracts import STOREFRONT_LOGIN_HOOK
 from app.core.plugins import BasePlugin
+from app.plugins.meta_login.jobs import STALE_SIGNUPS_PURGE_JOB
 from app.plugins.meta_login.config import (
     APP_ID_KEY,
     APP_SECRET_KEY,
@@ -12,7 +13,7 @@ from app.plugins.meta_login.config import (
     DEFAULT_GRAPH_VERSION,
     GRAPH_VERSION_KEY,
 )
-from app.plugins.meta_login.models import MetaDeletionRequestORM, MetaLoginIdentityORM
+from app.plugins.meta_login.models import MetaDeletionRequestORM, MetaLoginIdentityORM, MetaLoginPendingProfileORM
 from app.plugins.meta_login.router import router as meta_login_router
 
 STOREFRONT_SCRIPT = "meta_login/templates/storefront.jinja2"
@@ -29,11 +30,15 @@ class MetaLoginPlugin(BasePlugin):
     author = "ZenShop Team"
 
     def get_models(self) -> List[Any]:
-        return [MetaLoginIdentityORM, MetaDeletionRequestORM]
+        return [MetaLoginIdentityORM, MetaLoginPendingProfileORM, MetaDeletionRequestORM]
 
     def get_api_router(self) -> Optional[APIRouter]:
         """Endpoints under /api/v1/plugins/meta_login (login flow and Meta's privacy callbacks)."""
         return meta_login_router
+
+    def get_background_jobs(self) -> List[Any]:
+        """Daily removal of the sign-ups never completed."""
+        return [STALE_SIGNUPS_PURGE_JOB]
 
     def get_storefront_scripts(self) -> List[str]:
         return [STOREFRONT_SCRIPT]

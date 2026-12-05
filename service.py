@@ -1,4 +1,4 @@
-"""Application services of the plugin: the login round trip and Meta's privacy callbacks.
+"""Application services of the plugin: the login round trip, the sign-up completion and Meta's privacy callbacks.
 
 They orchestrate the collaborators through small interfaces (DIP): the Graph client, the account
 resolver rules, the identity store and the core adapter are all injected.
@@ -18,7 +18,8 @@ from app.plugins.meta_login.account_linker import (
     ResolutionKind,
 )
 from app.plugins.meta_login.graph_client import IFacebookOAuthClient
-from app.plugins.meta_login.state import PendingLink, PendingLinkCodec
+from app.plugins.meta_login.profile import ProfileData, ProfileRules
+from app.plugins.meta_login.state import PendingLink, PendingLinkCodec, PendingProfileCodec, PendingSignup
 
 
 class OutcomeKind(str, Enum):
@@ -26,6 +27,7 @@ class OutcomeKind(str, Enum):
     TWO_FACTOR = "two_factor"
     PASSWORD_CHANGE = "password_change"
     LINK_REQUIRED = "link_required"
+    PROFILE_REQUIRED = "profile_required"
     EMAIL_REQUIRED = "email_required"
     REFUSED = "refused"
 
@@ -35,6 +37,7 @@ class LoginOutcome:
     kind: OutcomeKind
     token: Optional[TokenResponse] = None
     pending_link: Optional[str] = None
+    pending_profile: Optional[str] = None
     reason: str = ""
 
 
@@ -49,9 +52,23 @@ class IIdentityStore(Protocol):
 
 
 class IAccountRegistry(IAccountDirectory, Protocol):
-    def create_customer(self, profile: FacebookProfile) -> Any: ...
+    def create_customer(self, profile: FacebookProfile) -> Any:
+        """A new customer account, disabled until ``activate``."""
+        ...
+
+    def activate(self, user: Any) -> None: ...
+
+    def apply_profile(self, user: Any, data: ProfileData) -> None: ...
 
     def announce_registration(self, user: Any) -> None: ...
+
+
+class IPendingProfiles(Protocol):
+    def is_pending(self, user_id: int) -> bool: ...
+
+    def add(self, user_id: int) -> None: ...
+
+    def clear(self, user_id: int) -> None: ...
 
 
 class ISessionStarter(Protocol):
@@ -76,6 +93,9 @@ class MetaLoginService:
         sessions: ISessionStarter,
         links: PendingLinkCodec,
         commit: Callable[[], None],
+        pending: IPendingProfiles,
+        signups: PendingProfileCodec,
+        rules: ProfileRules,
         auto_create: bool = True,
     ):
         self._oauth = oauth
@@ -84,7 +104,10 @@ class MetaLoginService:
         self._sessions = sessions
         self._links = links
         self._commit = commit
-        self._resolver = AccountResolver(identities, accounts, auto_create=auto_create)
+        self._pending = pending
+        self._signups = signups
+        self._rules = rules
+        self._resolver = AccountResolver(identities, accounts, pending, auto_create=auto_create)
 
     def complete(self, code: str, redirect_uri: str, next_path: str) -> LoginOutcome:
         """Finish the OAuth round trip. Raises ``FacebookOAuthError`` when Facebook does not confirm the user."""
@@ -93,15 +116,24 @@ class MetaLoginService:
 
         if resolution.kind is ResolutionKind.SIGN_IN:
             self._identities.touch_login(profile.id)
+            self._pending.clear(resolution.user.id)  # activated by the staff in the meantime
             self._commit()
             return outcome_for_token(self._sessions.start(resolution.user))
 
         if resolution.kind is ResolutionKind.CREATE:
             user = self._accounts.create_customer(profile)
             self._identities.link(profile.id, user.id)
+            if not self._rules.is_complete(user):
+                self._pending.add(user.id)
+                return self._ask_profile(profile.id, user.id, next_path)
+            self._accounts.activate(user)
             self._commit()
             self._accounts.announce_registration(user)
             return outcome_for_token(self._sessions.start(user))
+
+        if resolution.kind is ResolutionKind.COMPLETE_PROFILE:
+            self._identities.link(profile.id, resolution.user.id)
+            return self._ask_profile(profile.id, resolution.user.id, next_path)
 
         if resolution.kind is ResolutionKind.LINK_REQUIRED:
             pending = self._links.issue(profile.id, profile.normalized_email, next_path)
@@ -111,6 +143,11 @@ class MetaLoginService:
             return LoginOutcome(OutcomeKind.EMAIL_REQUIRED, reason=resolution.reason)
         return LoginOutcome(OutcomeKind.REFUSED, reason=resolution.reason)
 
+    def _ask_profile(self, facebook_id: str, user_id: int, next_path: str) -> LoginOutcome:
+        self._commit()
+        token = self._signups.issue(facebook_id, user_id, next_path)
+        return LoginOutcome(OutcomeKind.PROFILE_REQUIRED, pending_profile=token)
+
     def link_confirmed(self, pending: PendingLink, password_check: TokenResponse) -> LoginOutcome:
         """Link the pending identity once the core login accepted the customer's password."""
         user = self._accounts.find_by_email(pending.email)
@@ -119,6 +156,54 @@ class MetaLoginService:
         self._identities.link(pending.facebook_id, user.id)
         self._commit()
         return outcome_for_token(password_check)
+
+
+class SignupUnavailableError(ValueError):
+    """The pending sign-up no longer exists (completed, unlinked or taken over by the staff)."""
+
+
+class ProfileCompletionService:
+    """Second step of a Facebook sign-up: store the missing data, then activate and sign in."""
+
+    def __init__(
+        self,
+        identities: IIdentityStore,
+        accounts: IAccountRegistry,
+        pending: IPendingProfiles,
+        sessions: ISessionStarter,
+        rules: ProfileRules,
+        commit: Callable[[], None],
+    ):
+        self._identities = identities
+        self._accounts = accounts
+        self._pending = pending
+        self._sessions = sessions
+        self._rules = rules
+        self._commit = commit
+
+    def account(self, signup: PendingSignup) -> Any:
+        """The account waiting for its data; raises ``SignupUnavailableError``."""
+        user = None
+        if self._identities.user_id_for(signup.facebook_id) == signup.user_id:
+            user = self._accounts.get(signup.user_id)
+        if (
+            user is None
+            or not self._accounts.is_customer(user)
+            or user.is_active
+            or not self._pending.is_pending(user.id)
+        ):
+            raise SignupUnavailableError("no pending sign-up")
+        return user
+
+    def complete(self, signup: PendingSignup, data: ProfileData) -> LoginOutcome:
+        user = self.account(signup)
+        self._accounts.apply_profile(user, self._rules.check(data))
+        self._accounts.activate(user)
+        self._pending.clear(user.id)
+        self._identities.touch_login(signup.facebook_id)
+        self._commit()
+        self._accounts.announce_registration(user)
+        return outcome_for_token(self._sessions.start(user))
 
 
 def hash_facebook_id(facebook_id: str) -> str:

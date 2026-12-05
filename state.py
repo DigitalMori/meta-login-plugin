@@ -3,7 +3,8 @@
 - ``OAuthStateCodec``: CSRF protection of the OAuth round trip (random ``state`` echoed by Facebook,
   bound to a sealed cookie that also carries where to go afterwards).
 - ``PendingLinkCodec``: the Facebook identity waiting for the customer's password before being linked.
-Both are sealed (encrypted + authenticated) with a distinct purpose, so one can never be replayed as the other.
+- ``PendingProfileCodec``: the Facebook sign-up waiting for the missing account data.
+All are sealed (encrypted + authenticated) with a distinct purpose, so one can never be replayed as the other.
 """
 
 import hmac
@@ -16,8 +17,10 @@ from app.core.security.crypto import seal_payload, unseal_payload
 
 STATE_PURPOSE = "meta_login.state"
 LINK_PURPOSE = "meta_login.link"
+PROFILE_PURPOSE = "meta_login.profile"
 STATE_TTL_SECONDS = 600
 LINK_TTL_SECONDS = 600
+PROFILE_TTL_SECONDS = 1800
 DEFAULT_NEXT_PATH = "/"
 MAX_NEXT_LENGTH = 512
 # Customer-facing pages only: never send a freshly signed-in customer to the API, the backoffice or /login
@@ -114,3 +117,25 @@ class PendingLinkCodec(_SealedCodec):
         if not facebook_id or not email:
             raise InvalidFlowTokenError("incomplete link token")
         return PendingLink(facebook_id=facebook_id, email=email, next_path=safe_next_path(data.get("next")))
+
+
+@dataclass(frozen=True)
+class PendingSignup:
+    facebook_id: str
+    user_id: int
+    next_path: str
+
+
+class PendingProfileCodec(_SealedCodec):
+    purpose = PROFILE_PURPOSE
+    ttl_seconds = PROFILE_TTL_SECONDS
+
+    def issue(self, facebook_id: str, user_id: int, next_path: str) -> str:
+        return self._encode({"fb": str(facebook_id), "uid": int(user_id), "next": safe_next_path(next_path)})
+
+    def read(self, token: Optional[str]) -> PendingSignup:
+        data = self._decode(token)
+        facebook_id, user_id = str(data.get("fb") or ""), data.get("uid")
+        if not facebook_id or not isinstance(user_id, int):
+            raise InvalidFlowTokenError("incomplete profile token")
+        return PendingSignup(facebook_id=facebook_id, user_id=user_id, next_path=safe_next_path(data.get("next")))

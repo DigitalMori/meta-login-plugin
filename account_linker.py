@@ -4,6 +4,7 @@
 2. Facebook gave no email -> ask the customer to grant it.
 3. Email of an existing account -> never link automatically: the customer confirms with the password.
 4. Unknown email -> create a customer account, when the store allows it.
+An account created through Facebook and still waiting for its missing data goes back to that step.
 Staff accounts (any non-customer role) and disabled accounts are never reachable through Facebook.
 """
 
@@ -17,6 +18,7 @@ from app.core.utils import normalize_email
 class ResolutionKind(str, Enum):
     SIGN_IN = "sign_in"
     CREATE = "create"
+    COMPLETE_PROFILE = "complete_profile"
     LINK_REQUIRED = "link_required"
     EMAIL_REQUIRED = "email_required"
     REFUSED = "refused"
@@ -45,6 +47,10 @@ class IIdentityLookup(Protocol):
     def user_id_for(self, facebook_id: str) -> Optional[int]: ...
 
 
+class IPendingProfileLookup(Protocol):
+    def is_pending(self, user_id: int) -> bool: ...
+
+
 class IAccountDirectory(Protocol):
     def get(self, user_id: int) -> Any: ...
 
@@ -52,11 +58,20 @@ class IAccountDirectory(Protocol):
 
     def is_active_customer(self, user: Any) -> bool: ...
 
+    def is_customer(self, user: Any) -> bool: ...
+
 
 class AccountResolver:
-    def __init__(self, identities: IIdentityLookup, accounts: IAccountDirectory, auto_create: bool = True):
+    def __init__(
+        self,
+        identities: IIdentityLookup,
+        accounts: IAccountDirectory,
+        pending: IPendingProfileLookup,
+        auto_create: bool = True,
+    ):
         self._identities = identities
         self._accounts = accounts
+        self._pending = pending
         self._auto_create = auto_create
 
     def resolve(self, profile: FacebookProfile) -> Resolution:
@@ -64,9 +79,7 @@ class AccountResolver:
         if linked_id is not None:
             user = self._accounts.get(linked_id)
             if user is not None:
-                if not self._accounts.is_active_customer(user):
-                    return Resolution(ResolutionKind.REFUSED, reason="account_not_allowed")
-                return Resolution(ResolutionKind.SIGN_IN, user=user)
+                return self._existing(user, ResolutionKind.SIGN_IN)
 
         email = profile.normalized_email
         if not email or "@" not in email:
@@ -74,10 +87,15 @@ class AccountResolver:
 
         existing = self._accounts.find_by_email(email)
         if existing is not None:
-            if not self._accounts.is_active_customer(existing):
-                return Resolution(ResolutionKind.REFUSED, reason="account_not_allowed")
-            return Resolution(ResolutionKind.LINK_REQUIRED, user=existing)
+            return self._existing(existing, ResolutionKind.LINK_REQUIRED)
 
         if not self._auto_create:
             return Resolution(ResolutionKind.REFUSED, reason="signup_disabled")
         return Resolution(ResolutionKind.CREATE)
+
+    def _existing(self, user: Any, when_active: ResolutionKind) -> Resolution:
+        if self._accounts.is_active_customer(user):
+            return Resolution(when_active, user=user)
+        if self._accounts.is_customer(user) and self._pending.is_pending(user.id):
+            return Resolution(ResolutionKind.COMPLETE_PROFILE, user=user)
+        return Resolution(ResolutionKind.REFUSED, reason="account_not_allowed")

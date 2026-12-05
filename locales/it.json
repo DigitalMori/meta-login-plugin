@@ -33,5 +33,16 @@
   "Code": "Codice",
   "Verify": "Verifica",
   "Invalid code.": "Codice non valido.",
-  "You must choose a new password: please sign in with your email and password.": "Devi scegliere una nuova password: accedi con email e password."
+  "You must choose a new password: please sign in with your email and password.": "Devi scegliere una nuova password: accedi con email e password.",
+  "Complete your account": "Completa il tuo account",
+  "Your account stays inactive until you enter the missing data.": "Il tuo account resta disattivo finché non inserisci i dati mancanti.",
+  "First name": "Nome",
+  "Last name": "Cognome",
+  "Country that issued the fiscal code": "Paese che ha rilasciato il codice fiscale",
+  "Fiscal code": "Codice fiscale",
+  "Phone (optional)": "Telefono (facoltativo)",
+  "Password (optional)": "Password (facoltativa)",
+  "Activate account": "Attiva account",
+  "Your account is not active yet: sign in with Facebook again to complete it.": "Il tuo account non è ancora attivo: accedi di nuovo con Facebook per completarlo.",
+  "Check the data you entered.": "Controlla i dati inseriti."
 }

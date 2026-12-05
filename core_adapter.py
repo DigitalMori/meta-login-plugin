@@ -11,8 +11,11 @@ from fastapi import Depends, Response
 from sqlalchemy.orm import Session
 
 from app.core.collaborators import get_event_bus, get_password_hasher, get_token_service
+from app.controllers.user import UserController
 from app.core.config import settings
+from app.core.exceptions import DomainException
 from app.core.roles import CUSTOMER_ROLE, is_customer
+from app.core.security.crypto import encrypt_field
 from app.core.session_cookies import CUSTOMER_TOKEN_COOKIE
 from app.core.utils import display_name_of, generate_avatar_base64
 from app.db.models import UserORM
@@ -23,6 +26,7 @@ from app.services.auth.accounts import role_name_of
 from app.services.auth.email_verification import mark_verified
 from app.services.auth.tokens import SessionTokenIssuer
 from app.plugins.meta_login.account_linker import FacebookProfile
+from app.plugins.meta_login.profile import ProfileData
 
 STOREFRONT_PORTAL = "storefront"
 USER_REGISTERED_EVENT = "user.registered"
@@ -44,11 +48,15 @@ class CoreAccountDirectory:
         return self._users.find_by_email(email)
 
     def is_active_customer(self, user: Any) -> bool:
-        return bool(getattr(user, "is_active", False)) and is_customer(role_name_of(user))
+        return bool(getattr(user, "is_active", False)) and self.is_customer(user)
+
+    def is_customer(self, user: Any) -> bool:
+        return is_customer(role_name_of(user))
 
     def create_customer(self, profile: FacebookProfile) -> Any:
         """New customer from a Facebook profile: email already confirmed by Facebook, unusable random password
-        (the customer can set one with "forgot password")."""
+        (the customer can choose one while completing the profile, or with "forgot password").
+        Disabled until ``activate``."""
         role = self._users.get_role_by_name(CUSTOMER_ROLE)
         first_name = (profile.first_name or "")[:100] or None
         last_name = (profile.last_name or "")[:100] or None
@@ -59,18 +67,48 @@ class CoreAccountDirectory:
             last_name=last_name,
             role_id=role.id if role else None,
             propic=generate_avatar_base64(f"{first_name or ''} {last_name or ''}".strip() or profile.normalized_email),
-            is_active=True,
+            is_active=False,
         )
         mark_verified(user)
         self._session.add(user)
         self._session.flush()
         return user
 
+    def activate(self, user: Any) -> None:
+        user.is_active = True
+
+    def apply_profile(self, user: Any, data: ProfileData) -> None:
+        """Store already validated data (see ``ProfileRules.check``), encrypted like the core registration does."""
+        user.first_name = data.first_name
+        user.last_name = data.last_name
+        user.phone = data.phone
+        user.tax_id = encrypt_field(data.tax_id)
+        user.tax_country = data.tax_country
+        user.propic = generate_avatar_base64(f"{data.first_name} {data.last_name}")
+        if data.password:
+            user.password = self._hasher.hash(data.password)
+        self._session.flush()
+
     def announce_registration(self, user: Any) -> None:
         """Welcome email and other ``user.registered`` subscribers (call after the commit)."""
         self._events.publish(
             USER_REGISTERED_EVENT, user_id=user.id, name=display_name_of(user), email=user.email, verify_token=None,
         )
+
+
+class CoreAccountRemover:
+    """Deletes an account through the core use case (orders and plugin guards are honoured)."""
+
+    def __init__(self, session: Session):
+        self._session = session
+
+    def remove(self, user_id: int) -> bool:
+        try:
+            UserController(db=self._session).delete(user_id)
+        except DomainException:
+            self._session.rollback()
+            return False
+        return True
 
 
 class CoreSessionStarter:
