@@ -23,7 +23,6 @@
   "Try again": "Riprova",
   "Cancel": "Annulla",
   "Link your Facebook account": "Collega il tuo account Facebook",
-  "An account with this email already exists. Enter its password to link Facebook to it.": "Esiste già un account con questa email. Inserisci la sua password per collegarlo a Facebook.",
   "Password": "Password",
   "Link and sign in": "Collega e accedi",
   "Wrong password.": "Password errata.",
@@ -44,5 +43,16 @@
   "Password (optional)": "Password (facoltativa)",
   "Activate account": "Attiva account",
   "Your account is not active yet: sign in with Facebook again to complete it.": "Il tuo account non è ancora attivo: accedi di nuovo con Facebook per completarlo.",
-  "Check the data you entered.": "Controlla i dati inseriti."
+  "Check the data you entered.": "Controlla i dati inseriti.",
+  "Enter the password of your account to link Facebook to it.": "Inserisci la password del tuo account per collegarlo a Facebook.",
+  "Facebook account linked": "Account Facebook collegato",
+  "You can sign in with Facebook. Unlinking keeps your account and orders: use \"forgot password\" if you never chose a password.": "Puoi accedere con Facebook. Scollegandolo conservi account e ordini: usa \"password dimenticata\" se non hai mai scelto una password.",
+  "Unlink Facebook": "Scollega Facebook",
+  "Facebook account unlinked.": "Account Facebook scollegato.",
+  "A Facebook account was linked to your account": "Un account Facebook è stato collegato al tuo account",
+  "A Facebook account was just linked to your store account and can now sign in to it. If it was not you, unlink it from your account page and change your password.": "Un account Facebook è appena stato collegato al tuo account del negozio e ora può accedervi. Se non sei stato tu, scollegalo dalla pagina del tuo account e cambia la password.",
+  "Confirm the email of new sign-ups": "Conferma l'email delle nuove registrazioni",
+  "New customers who sign up with Facebook must also open the store's confirmation link before ordering. Switch off to trust the address Facebook reports.": "I nuovi clienti che si registrano con Facebook devono aprire anche il link di conferma del negozio prima di ordinare. Disattiva per fidarti dell'indirizzo comunicato da Facebook.",
+  "We sent you a confirmation link: open it to place orders.": "Ti abbiamo inviato un link di conferma: aprilo per effettuare ordini.",
+  "Complete the verification before continuing.": "Completa la verifica prima di continuare."
 }

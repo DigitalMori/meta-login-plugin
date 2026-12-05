@@ -3,13 +3,16 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter
 
 from app.core.i18n import N_
-from app.core.plugin_contracts import STOREFRONT_LOGIN_HOOK
+from app.core.plugin_contracts import STOREFRONT_LOGIN_HOOK, STOREFRONT_PROFILE_HOOK
 from app.core.plugins import BasePlugin
+from app.db.schema_patches import AddMissingColumns, Column, RunWhenTablesExist
 from app.plugins.meta_login.jobs import STALE_SIGNUPS_PURGE_JOB
+from app.plugins.meta_login.lifecycle import forget_account, release_to_staff
 from app.plugins.meta_login.config import (
     APP_ID_KEY,
     APP_SECRET_KEY,
     AUTO_CREATE_KEY,
+    CONFIRM_EMAIL_KEY,
     DEFAULT_GRAPH_VERSION,
     GRAPH_VERSION_KEY,
 )
@@ -18,6 +21,7 @@ from app.plugins.meta_login.router import router as meta_login_router
 
 STOREFRONT_SCRIPT = "meta_login/templates/storefront.jinja2"
 LOGIN_HOOK_TEMPLATE = "meta_login/templates/login_hook.jinja2"
+PROFILE_HOOK_TEMPLATE = "meta_login/templates/profile_hook.jinja2"
 
 
 class MetaLoginPlugin(BasePlugin):
@@ -36,6 +40,25 @@ class MetaLoginPlugin(BasePlugin):
         """Endpoints under /api/v1/plugins/meta_login (login flow and Meta's privacy callbacks)."""
         return meta_login_router
 
+    def on_user_create(self, user: Any, session: Any) -> None:
+        """Nothing to do: accounts created elsewhere have no Facebook link."""
+
+    def on_user_update(self, user: Any, session: Any) -> None:
+        release_to_staff(user, session)
+
+    def on_user_delete(self, user_id: int, session: Any) -> None:
+        forget_account(user_id, session)
+
+    def get_schema_patches(self) -> List[Any]:
+        """Newer columns, and removal of the links whose account is gone (left by older versions)."""
+        return [AddMissingColumns("meta_login_identities", (Column("credential_stamp", "VARCHAR(64) NULL"),)), RunWhenTablesExist(
+            ("meta_login_identities", "meta_login_pending_profiles", "users"),
+            (
+                "DELETE FROM meta_login_identities WHERE user_id NOT IN (SELECT id FROM users)",
+                "DELETE FROM meta_login_pending_profiles WHERE user_id NOT IN (SELECT id FROM users)",
+            ),
+        )]
+
     def get_background_jobs(self) -> List[Any]:
         """Daily removal of the sign-ups never completed."""
         return [STALE_SIGNUPS_PURGE_JOB]
@@ -44,7 +67,8 @@ class MetaLoginPlugin(BasePlugin):
         return [STOREFRONT_SCRIPT]
 
     def get_storefront_hooks(self) -> Dict[str, List[str]]:
-        return {"storefront_scripts": [STOREFRONT_SCRIPT], STOREFRONT_LOGIN_HOOK: [LOGIN_HOOK_TEMPLATE]}
+        return {"storefront_scripts": [STOREFRONT_SCRIPT], STOREFRONT_LOGIN_HOOK: [LOGIN_HOOK_TEMPLATE],
+                STOREFRONT_PROFILE_HOOK: [PROFILE_HOOK_TEMPLATE]}
 
     def get_extra_settings_schema(self) -> List[Dict[str, Any]]:
         return [
@@ -82,6 +106,16 @@ class MetaLoginPlugin(BasePlugin):
                 "description": N_(
                     "Create a customer account when someone signs in with Facebook for the first time. "
                     "Existing accounts are always linked only after their password is confirmed."
+                ),
+            },
+            {
+                "key": CONFIRM_EMAIL_KEY,
+                "label": N_("Confirm the email of new sign-ups"),
+                "type": "boolean",
+                "default": True,
+                "description": N_(
+                    "New customers who sign up with Facebook must also open the store's confirmation link before "
+                    "ordering. Switch off to trust the address Facebook reports."
                 ),
             },
         ]

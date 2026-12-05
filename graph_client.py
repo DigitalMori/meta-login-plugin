@@ -9,11 +9,14 @@ import httpx
 
 from app.plugins.meta_login.account_linker import FacebookProfile
 from app.plugins.meta_login.config import MetaLoginConfig
+from app.plugins.meta_login.log_redaction import redact_requests_to
 
 DIALOG_BASE_URL = "https://www.facebook.com"
 GRAPH_BASE_URL = "https://graph.facebook.com"
 SCOPES = "public_profile,email"
 TIMEOUT_SECONDS = 10.0
+
+redact_requests_to("graph.facebook.com")
 
 
 class FacebookOAuthError(Exception):
@@ -21,9 +24,9 @@ class FacebookOAuthError(Exception):
 
 
 class IFacebookOAuthClient(Protocol):
-    def authorization_url(self, redirect_uri: str, state: str, rerequest: bool = False) -> str: ...
+    def authorization_url(self, redirect_uri: str, state: str, rerequest: bool = False, code_challenge: str = "") -> str: ...
 
-    def exchange_code(self, code: str, redirect_uri: str) -> str: ...
+    def exchange_code(self, code: str, redirect_uri: str, code_verifier: str = "") -> str: ...
 
     def fetch_profile(self, access_token: str) -> FacebookProfile: ...
 
@@ -31,12 +34,18 @@ class IFacebookOAuthClient(Protocol):
 class FacebookGraphClient:
     def __init__(self, config: MetaLoginConfig, http: Optional[httpx.Client] = None):
         self._config = config
+        self._owns_http = http is None
         self._http = http or httpx.Client(timeout=TIMEOUT_SECONDS)
+
+    def close(self) -> None:
+        """Release the connections of the client created here (an injected one belongs to its owner)."""
+        if self._owns_http:
+            self._http.close()
 
     def _graph_url(self, path: str) -> str:
         return f"{GRAPH_BASE_URL}/{self._config.graph_version}/{path.lstrip('/')}"
 
-    def authorization_url(self, redirect_uri: str, state: str, rerequest: bool = False) -> str:
+    def authorization_url(self, redirect_uri: str, state: str, rerequest: bool = False, code_challenge: str = "") -> str:
         params = {
             "client_id": self._config.app_id,
             "redirect_uri": redirect_uri,
@@ -46,6 +55,8 @@ class FacebookGraphClient:
         }
         if rerequest:
             params["auth_type"] = "rerequest"
+        if code_challenge:
+            params.update(code_challenge=code_challenge, code_challenge_method="S256")
         return f"{DIALOG_BASE_URL}/{self._config.graph_version}/dialog/oauth?{urlencode(params)}"
 
     def _get(self, path: str, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -63,16 +74,19 @@ class FacebookGraphClient:
             raise FacebookOAuthError(f"Graph API error (HTTP {response.status_code}, code {code})")
         return body
 
-    def exchange_code(self, code: str, redirect_uri: str) -> str:
+    def exchange_code(self, code: str, redirect_uri: str, code_verifier: str = "") -> str:
         """Access token for ``code``, after checking it was issued to this app (no token substitution)."""
         if not code:
             raise FacebookOAuthError("missing authorization code")
-        body = self._get("oauth/access_token", {
+        params = {
             "client_id": self._config.app_id,
             "client_secret": self._config.app_secret,
             "redirect_uri": redirect_uri,
             "code": code,
-        })
+        }
+        if code_verifier:
+            params["code_verifier"] = code_verifier
+        body = self._get("oauth/access_token", params)
         token = str(body.get("access_token") or "")
         if not token:
             raise FacebookOAuthError("no access token in the code exchange")

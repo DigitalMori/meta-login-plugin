@@ -1,0 +1,33 @@
+{# Meta Login: the customer's Facebook link on the account page (core hook "storefront_profile"). #}
+<div id="metaLoginAccount" class="hidden pt-4 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+    <div class="min-w-0">
+        <div class="text-xs font-semibold text-white flex items-center gap-1.5">
+            <i class="ti ti-brand-facebook text-base" aria-hidden="true"></i>
+            <span>{{ _('Facebook account linked') }}</span>
+        </div>
+        <div class="text-xs text-slate-400">{{ _('You can sign in with Facebook. Unlinking keeps your account and orders: use "forgot password" if you never chose a password.') }}</div>
+    </div>
+    {{ ui.button(label=_('Unlink Facebook'), icon='ti ti-unlink', variant='secondary', id='btnMetaUnlink', type='button', extra_class='shrink-0 text-xs') }}
+</div>
+<script nonce="{{ script_nonce() }}">
+    (function metaLoginAccount() {
+        const box = document.getElementById('metaLoginAccount');
+        const button = document.getElementById('btnMetaUnlink');
+        if (!box || !button) return;
+        const url = '/api/v1/plugins/meta_login/account';
+        ZenUI.api.request(url, { skipAuthRedirect: true }).then((r) => {
+            if (r.ok && r.data && r.data.linked) box.classList.remove('hidden');
+        });
+        button.addEventListener('click', async () => {
+            button.disabled = true;
+            const r = await ZenUI.api.request(url, { method: 'DELETE' });
+            button.disabled = false;
+            if (r.ok) {
+                box.classList.add('hidden');
+                ZenUI.alert.success('accountAlert', {{ _('Facebook account unlinked.') | tojson }});
+            } else {
+                ZenUI.alert.error('accountAlert', r.message);
+            }
+        });
+    })();
+</script>

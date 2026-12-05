@@ -4,6 +4,9 @@ Everything else depends on the small interfaces implemented here, so a change in
 has to be followed in this file (and is caught by its tests).
 """
 
+import hashlib
+import html
+import logging
 import secrets
 from typing import Any, Optional
 
@@ -13,23 +16,33 @@ from sqlalchemy.orm import Session
 from app.core.collaborators import get_event_bus, get_password_hasher, get_token_service
 from app.controllers.user import UserController
 from app.core.config import settings
+from app.core.i18n import DEFAULT_LOCALE, N_, get_translator
 from app.core.exceptions import DomainException
 from app.core.roles import CUSTOMER_ROLE, is_customer
 from app.core.security.crypto import encrypt_field
 from app.core.session_cookies import CUSTOMER_TOKEN_COOKIE
-from app.core.utils import display_name_of, generate_avatar_base64
+from app.core.utils import display_name_of, generate_avatar_base64, normalize_email
 from app.db.models import UserORM
 from app.repositories.user import UserRepository
 from app.routes.auth import get_auth_controller
-from app.schemas.auth import LoginRequest, TokenResponse
+from app.schemas.auth import LoginRequest, TokenResponse, TwoFactorVerifyLoginRequest
+from app.services.audit import DatabaseAuditSink
+from app.services.email.factory import get_email_service
+from app.services.email.models import EmailMessage
 from app.services.auth.accounts import role_name_of
-from app.services.auth.email_verification import mark_verified
+from app.services.auth.email_verification import EmailVerificationTokens, mark_pending, mark_verified
 from app.services.auth.tokens import SessionTokenIssuer
 from app.plugins.meta_login.account_linker import FacebookProfile
 from app.plugins.meta_login.profile import ProfileData
 
 STOREFRONT_PORTAL = "storefront"
 USER_REGISTERED_EVENT = "user.registered"
+LINKED_SUBJECT = N_("A Facebook account was linked to your account")
+LINKED_BODY = N_(
+    "A Facebook account was just linked to your store account and can now sign in to it. "
+    "If it was not you, unlink it from your account page and change your password."
+)
+logger = logging.getLogger(__name__)
 
 
 class CoreAccountDirectory:
@@ -53,8 +66,12 @@ class CoreAccountDirectory:
     def is_customer(self, user: Any) -> bool:
         return is_customer(role_name_of(user))
 
+    def credential_stamp(self, user: Any) -> str:
+        """Changes whenever the password or the email address does."""
+        return hashlib.sha256(f"{user.password}\n{normalize_email(user.email)}".encode("utf-8")).hexdigest()
+
     def create_customer(self, profile: FacebookProfile) -> Any:
-        """New customer from a Facebook profile: email already confirmed by Facebook, unusable random password
+        """New customer from a Facebook profile: email reported by Facebook (see ``require_email_confirmation``), unusable random password
         (the customer can choose one while completing the profile, or with "forgot password").
         Disabled until ``activate``."""
         role = self._users.get_role_by_name(CUSTOMER_ROLE)
@@ -77,6 +94,10 @@ class CoreAccountDirectory:
     def activate(self, user: Any) -> None:
         user.is_active = True
 
+    def require_email_confirmation(self, user: Any) -> str:
+        mark_pending(user)
+        return EmailVerificationTokens().issue(user)
+
     def apply_profile(self, user: Any, data: ProfileData) -> None:
         """Store already validated data (see ``ProfileRules.check``), encrypted like the core registration does."""
         user.first_name = data.first_name
@@ -89,10 +110,10 @@ class CoreAccountDirectory:
             user.password = self._hasher.hash(data.password)
         self._session.flush()
 
-    def announce_registration(self, user: Any) -> None:
+    def announce_registration(self, user: Any, verify_token: Optional[str] = None) -> None:
         """Welcome email and other ``user.registered`` subscribers (call after the commit)."""
         self._events.publish(
-            USER_REGISTERED_EVENT, user_id=user.id, name=display_name_of(user), email=user.email, verify_token=None,
+            USER_REGISTERED_EVENT, user_id=user.id, name=display_name_of(user), email=user.email, verify_token=verify_token,
         )
 
 
@@ -109,6 +130,31 @@ class CoreAccountRemover:
             self._session.rollback()
             return False
         return True
+
+
+class CoreLinkEvents:
+    """Trace of the changes to a customer's Facebook link."""
+
+    def __init__(self, session: Session):
+        self._session = session
+        self._audit = DatabaseAuditSink(session)
+
+    def announce_linked(self, user: Any) -> None:
+        """Warn the owner by email: a mail failure never undoes a link the customer just confirmed."""
+        translate = get_translator(user.language or DEFAULT_LOCALE)
+        text = translate(LINKED_BODY)
+        message = EmailMessage(
+            to=user.email, subject=translate(LINKED_SUBJECT), body_text=text, body_html=f"<p>{html.escape(text)}</p>",
+        )
+        try:
+            result = get_email_service(db=self._session).send(message)
+            if not result.success:
+                logger.warning("Facebook link notice not sent to user %s: %s", user.id, result.error_message)
+        except Exception:
+            logger.exception("Facebook link notice not sent to user %s", user.id)
+
+    def record(self, user_id: int, action: str) -> None:
+        self._audit.record(user_id, STOREFRONT_PORTAL, action, "success", str(user_id), {})
 
 
 class CoreSessionStarter:
@@ -136,6 +182,20 @@ def set_customer_session_cookie(response: Response, token: TokenResponse) -> Non
         httponly=True,
         secure=settings.is_cookie_secure,
     )
+
+
+class CoreTwoFactorVerifier:
+    """Checks the second factor through the core (attempt budgets and replay protection included)."""
+
+    def __init__(self, auth_controller: Any):
+        self._auth = auth_controller
+
+    def verify(self, pre_auth_token: str, code: str) -> TokenResponse:
+        return self._auth.verify_2fa_login(payload=TwoFactorVerifyLoginRequest(pre_auth_token=pre_auth_token, code=code))
+
+
+def get_two_factor_verifier(auth_controller: Any = Depends(get_auth_controller)) -> "CoreTwoFactorVerifier":
+    return CoreTwoFactorVerifier(auth_controller)
 
 
 def get_password_confirmer(auth_controller: Any = Depends(get_auth_controller)) -> "CorePasswordConfirmer":

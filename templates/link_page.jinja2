@@ -1,0 +1,50 @@
+{# Meta Login: password confirmation of a pending Facebook link, used when a CAPTCHA protects the login. #}
+{% extends "base.jinja2" %}
+{% import "components/ui/index.jinja2" as ui %}
+
+{% block title %}{{ _('Link your Facebook account') }}{% endblock %}
+
+{% block topbar %}{% endblock %}
+
+{% block content %}
+<div class="bg-slate-950 min-h-screen flex items-center justify-center p-4 sm:p-6 text-slate-100 flex-1">
+    {% call ui.card(extra_class="w-full max-w-sm p-6 border border-white/10") %}
+        <h1 class="text-base font-semibold text-white mb-1">{{ _('Link your Facebook account') }}</h1>
+        <p class="text-xs text-slate-400 mb-4">{{ _('Enter the password of your account to link Facebook to it.') }}</p>
+        {{ ui.alert("metaLinkAlert", extra_class="mb-4") }}
+        <form id="metaLinkForm" class="space-y-4">
+            {{ ui.field(id='metaLinkPassword', label=_('Password'), icon='ti ti-lock', type='password', required=True, attrs='autocomplete="current-password"') }}
+            {{ captcha_widget('login') }}
+            {{ ui.button(label=_('Link and sign in'), icon='ti ti-brand-facebook', type='submit', id='metaLinkSubmit', variant='primary', extra_class='w-full py-2.5 text-xs') }}
+        </form>
+    {% endcall %}
+</div>
+<script nonce="{{ script_nonce() }}">
+    (function metaLoginLinkPage() {
+        const form = document.getElementById('metaLinkForm');
+        const submit = document.getElementById('metaLinkSubmit');
+        const next = {{ next_path | tojson }};
+        const messages = {
+            captcha: {{ _('Complete the verification before continuing.') | tojson }},
+            wrongPassword: {{ _('Wrong password.') | tojson }},
+        };
+        form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            ZenUI.alert.hide('metaLinkAlert');
+            const captchaHeaders = await ZenCaptcha.headers('login');
+            if (captchaHeaders === null) { ZenUI.alert.error('metaLinkAlert', messages.captcha); return; }
+            submit.disabled = true;
+            const r = await ZenUI.api.request('/api/v1/plugins/meta_login/link', {
+                method: 'POST', headers: captchaHeaders, skipAuthRedirect: true,
+                body: { password: document.getElementById('metaLinkPassword').value },
+            });
+            ZenCaptcha.reset('login');
+            submit.disabled = false;
+            if (!r.ok) { ZenUI.alert.error('metaLinkAlert', r.status === 401 ? messages.wrongPassword : r.message); return; }
+            if (r.data.status === 'two_factor') window.location.assign(r.data.next.split('#')[0] + '#meta_login=two_factor');
+            else if (r.data.status === 'password_change') window.location.assign('/login');
+            else window.location.assign(r.data.next);
+        });
+    })();
+</script>
+{% endblock %}

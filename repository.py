@@ -17,27 +17,38 @@ class MetaIdentityRepository:
         row = self._session.query(MetaLoginIdentityORM).filter_by(facebook_id=str(facebook_id)).first()
         return int(row.user_id) if row else None
 
-    def link(self, facebook_id: str, user_id: int) -> None:
+    def link(self, facebook_id: str, user_id: int, credential_stamp: str) -> None:
         """Link ``facebook_id`` to ``user_id``, replacing any previous link of either side."""
         self._session.query(MetaLoginIdentityORM).filter(
             (MetaLoginIdentityORM.facebook_id == str(facebook_id)) | (MetaLoginIdentityORM.user_id == user_id)
         ).delete(synchronize_session=False)
-        self._session.add(MetaLoginIdentityORM(facebook_id=str(facebook_id), user_id=user_id, last_login_at=utc_now()))
+        self._session.add(MetaLoginIdentityORM(
+            facebook_id=str(facebook_id), user_id=user_id, last_login_at=utc_now(), credential_stamp=credential_stamp,
+        ))
         self._session.flush()
 
-    def touch_login(self, facebook_id: str) -> None:
+    def credential_stamp_of(self, facebook_id: str) -> Optional[str]:
+        row = self._session.query(MetaLoginIdentityORM).filter_by(facebook_id=str(facebook_id)).first()
+        return str(row.credential_stamp) if row and row.credential_stamp else None
+
+    def is_linked(self, user_id: int) -> bool:
+        return self._session.query(MetaLoginIdentityORM).filter_by(user_id=user_id).first() is not None
+
+    def touch_login(self, facebook_id: str, credential_stamp: str) -> None:
         row = self._session.query(MetaLoginIdentityORM).filter_by(facebook_id=str(facebook_id)).first()
         if row:
             row.last_login_at = utc_now()
+            row.credential_stamp = credential_stamp
 
     def unlink_user(self, user_id: int) -> None:
         self._session.query(MetaLoginIdentityORM).filter_by(user_id=user_id).delete(synchronize_session=False)
 
-    def unlink(self, facebook_id: str) -> bool:
-        deleted = self._session.query(MetaLoginIdentityORM).filter_by(facebook_id=str(facebook_id)).delete(
-            synchronize_session=False
-        )
-        return bool(deleted)
+    def unlink(self, facebook_id: str, linked_before: Optional[datetime] = None) -> bool:
+        """Remove the link; with ``linked_before`` only a link that already existed then."""
+        query = self._session.query(MetaLoginIdentityORM).filter_by(facebook_id=str(facebook_id))
+        if linked_before is not None:
+            query = query.filter(MetaLoginIdentityORM.created_at <= linked_before)
+        return bool(query.delete(synchronize_session=False))
 
 
 class MetaPendingProfileRepository:

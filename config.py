@@ -9,6 +9,7 @@ APP_ID_KEY = "meta_login_app_id"
 APP_SECRET_KEY = "meta_login_app_secret"  # "secret" in the key: the core stores it encrypted and masks it
 GRAPH_VERSION_KEY = "meta_login_graph_version"
 AUTO_CREATE_KEY = "meta_login_auto_create"
+CONFIRM_EMAIL_KEY = "meta_login_confirm_email"
 
 DEFAULT_GRAPH_VERSION = "v24.0"
 
@@ -34,6 +35,7 @@ class MetaLoginConfig:
     app_secret: str
     graph_version: str = DEFAULT_GRAPH_VERSION
     auto_create_accounts: bool = True
+    confirm_email: bool = True
 
     @property
     def is_configured(self) -> bool:
@@ -47,4 +49,5 @@ class MetaLoginConfig:
             app_secret=(decrypt_field(extra.get(APP_SECRET_KEY) or "") or "").strip(),
             graph_version=_clean_version(extra.get(GRAPH_VERSION_KEY)),
             auto_create_accounts=_as_bool(extra.get(AUTO_CREATE_KEY), default=True),
+            confirm_email=_as_bool(extra.get(CONFIRM_EMAIL_KEY), default=True),
         )

@@ -14,7 +14,7 @@
                         retry: {{ _('Try again') | tojson }},
                         cancel: {{ _('Cancel') | tojson }},
                         linkTitle: {{ _('Link your Facebook account') | tojson }},
-                        linkText: {{ _('An account with this email already exists. Enter its password to link Facebook to it.') | tojson }},
+                        linkText: {{ _('Enter the password of your account to link Facebook to it.') | tojson }},
                         password: {{ _('Password') | tojson }},
                         link: {{ _('Link and sign in') | tojson }},
                         wrongPassword: {{ _('Wrong password.') | tojson }},
@@ -35,6 +35,7 @@
                         activate: {{ _('Activate account') | tojson }},
                         inactive: {{ _('Your account is not active yet: sign in with Facebook again to complete it.') | tojson }},
                         invalidData: {{ _('Check the data you entered.') | tojson }},
+                        confirmEmail: {{ _('We sent you a confirmation link: open it to place orders.') | tojson }},
                         passwordChange: {{ _('You must choose a new password: please sign in with your email and password.') | tojson }},
                     };
 
@@ -116,11 +117,14 @@
                         (inputs[0] || submit).focus();
                     }
 
-                    async function postJson(url, body) {
+                    async function postJson(url, body, extraHeaders) {
+                        // A visitor with another session cookie needs the CSRF token on every POST.
+                        const csrf = document.cookie.match(/(?:^|;\s*)zenshop_csrf_token=([^;]+)/);
+                        const headers = Object.assign({ 'Content-Type': 'application/json' }, csrf ? { 'X-CSRF-Token': decodeURIComponent(csrf[1]) } : {}, extraHeaders);
                         const response = await fetch(url, {
                             method: 'POST',
                             credentials: 'same-origin',
-                            headers: { 'Content-Type': 'application/json' },
+                            headers: headers,
                             body: JSON.stringify(body),
                         });
                         let data = {};
@@ -133,14 +137,14 @@
                         window.location.assign(nextPath || (window.location.pathname + window.location.search));
                     }
 
-                    function askTwoFactor(preAuthToken, nextPath) {
-                        if (!preAuthToken) { toast(T.failed, false); return; }
+                    function askTwoFactor(nextPath) {
                         dialog({
                             title: T.twoFaTitle, text: T.twoFaText, inputType: 'text', inputLabel: T.code,
                             autocomplete: 'one-time-code', submitLabel: T.verify,
                             onSubmit: async (code, close) => {
-                                const { response } = await postJson('/api/v1/auth/2fa/verify-login', { pre_auth_token: preAuthToken, code: String(code || '').trim() });
+                                const { response } = await postJson(API + '/two-factor', { code: String(code || '').trim() });
                                 if (response.status === 429) return T.tooMany;
+                                if (response.status === 401 || response.status === 410) { close(); toast(T.expired, false); return null; }
                                 if (!response.ok) return T.invalidCode;
                                 close();
                                 finish(nextPath);
@@ -161,7 +165,7 @@
                                 if (!response.ok) { close(); toast(T.refused, false); return null; }
                                 close();
                                 if (data.status === 'session') finish(data.next);
-                                else if (data.status === 'two_factor') askTwoFactor(data.pre_auth_token, data.next);
+                                else if (data.status === 'two_factor') askTwoFactor(data.next);
                                 else if (data.status === 'password_change') { toast(T.passwordChange, false); window.location.assign('/login'); }
                                 else toast(T.refused, false);
                                 return null;
@@ -191,7 +195,10 @@
                                 if (response.status === 410) { close(); toast(T.expired, false); return null; }
                                 if (!response.ok) return typeof data.detail === 'string' ? data.detail : T.invalidData;
                                 close();
-                                if (data.status === 'session') finish(data.next);
+                                if (data.status === 'session' && data.confirm_email) {
+                                    toast(T.confirmEmail, true);
+                                    window.setTimeout(() => window.location.assign(data.next), 4000);
+                                } else if (data.status === 'session') finish(data.next);
                                 else toast(T.failed, false);
                                 return null;
                             },
@@ -206,7 +213,7 @@
                         const reason = params.get('reason');
                         switch (params.get('meta_login')) {
                             case 'session': toast(T.signedIn, true); break;
-                            case 'two_factor': askTwoFactor(params.get('pre_auth')); break;
+                            case 'two_factor': askTwoFactor(); break;
                             case 'link_required': askPasswordToLink(); break;
                             case 'profile_required': askProfile(); break;
                             case 'email_required':

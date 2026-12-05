@@ -5,9 +5,12 @@ import binascii
 import hashlib
 import hmac
 import json
-from typing import Any, Dict
+import time
+from typing import Any, Callable, Dict
 
 MAX_SIGNED_REQUEST_LENGTH = 8192
+MAX_AGE_SECONDS = 3600  # an intercepted request stops working after this
+MAX_CLOCK_SKEW_SECONDS = 300
 
 
 class SignedRequestError(ValueError):
@@ -22,8 +25,8 @@ def _b64url_decode(segment: str) -> bytes:
         raise SignedRequestError("signed_request is not valid base64url") from exc
 
 
-def parse_signed_request(raw: str, app_secret: str) -> Dict[str, Any]:
-    """Return the payload of ``raw`` (``<signature>.<payload>``) after checking its HMAC-SHA256 signature."""
+def parse_signed_request(raw: str, app_secret: str, clock: Callable[[], float] = time.time) -> Dict[str, Any]:
+    """Return the payload of ``raw`` (``<signature>.<payload>``) after checking its HMAC-SHA256 signature and age."""
     if not app_secret:
         raise SignedRequestError("app secret not configured")
     if not raw or not isinstance(raw, str) or len(raw) > MAX_SIGNED_REQUEST_LENGTH or raw.count(".") != 1:
@@ -47,4 +50,7 @@ def parse_signed_request(raw: str, app_secret: str) -> Dict[str, Any]:
         raise SignedRequestError("unsupported signed_request algorithm")
     if not str(payload.get("user_id") or "").strip():
         raise SignedRequestError("signed_request without user_id")
+    issued_at = payload.get("issued_at")
+    if not isinstance(issued_at, int) or not -MAX_CLOCK_SKEW_SECONDS <= clock() - issued_at <= MAX_AGE_SECONDS:
+        raise SignedRequestError("signed_request is stale or without issued_at")
     return payload

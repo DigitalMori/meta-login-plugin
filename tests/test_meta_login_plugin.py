@@ -8,6 +8,7 @@ import base64
 import hashlib
 import hmac
 import json
+import time
 import uuid
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlsplit
@@ -17,7 +18,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from app.core.collaborators import get_password_hasher
-from app.core.rate_limit import login_limiter
+from app.core.rate_limit import login_limiter, two_factor_limiter
 from app.core.session_cookies import CUSTOMER_TOKEN_COOKIE
 from app.db.models import RoleORM, UserORM
 from app.main import app
@@ -26,10 +27,12 @@ from app.plugins.meta_login.config import (
     APP_ID_KEY,
     APP_SECRET_KEY,
     AUTO_CREATE_KEY,
+    CONFIRM_EMAIL_KEY,
     DEFAULT_GRAPH_VERSION,
     MetaLoginConfig,
 )
 from app.plugins.meta_login.graph_client import FacebookGraphClient, FacebookOAuthError
+from app.plugins.meta_login.limits import callback_limiter, flow_limiter
 from app.plugins.meta_login.models import MetaLoginIdentityORM, MetaLoginPendingProfileORM
 from app.plugins.meta_login.plugin import MetaLoginPlugin
 from app.plugins.meta_login.router import get_oauth_client
@@ -38,6 +41,7 @@ from app.plugins.meta_login.state import (
     InvalidFlowTokenError,
     OAuthStateCodec,
     PendingLinkCodec,
+    pkce_challenge,
     safe_next_path,
 )
 from tests.conftest import TestingSessionLocal
@@ -55,6 +59,8 @@ def _b64(data: bytes) -> str:
 
 
 def make_signed_request(payload: Dict[str, Any], secret: str = APP_SECRET) -> str:
+    if isinstance(payload, dict):
+        payload = {"issued_at": int(time.time()), **payload}
     encoded = _b64(json.dumps(payload).encode("utf-8"))
     signature = hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
     return f"{_b64(signature)}.{encoded}"
@@ -65,10 +71,12 @@ class FakeOAuthClient:
         self.profile = profile
         self.fail = fail
 
-    def authorization_url(self, redirect_uri: str, state: str, rerequest: bool = False) -> str:
+    def authorization_url(self, redirect_uri: str, state: str, rerequest: bool = False, code_challenge: str = "") -> str:
+        self.code_challenge = code_challenge
         return f"https://www.facebook.com/dialog/oauth?state={state}&redirect_uri={redirect_uri}"
 
-    def exchange_code(self, code: str, redirect_uri: str) -> str:
+    def exchange_code(self, code: str, redirect_uri: str, code_verifier: str = "") -> str:
+        self.code_verifier = code_verifier
         if self.fail:
             raise FacebookOAuthError("refused")
         return "user-token"
@@ -92,18 +100,25 @@ def _set_extra(values: Dict[str, Any]) -> None:
         db.commit()
 
 
+def _reset_limits() -> None:
+    for limiter in (login_limiter, two_factor_limiter, flow_limiter, callback_limiter):
+        limiter.reset()
+
+
 @pytest.fixture
 def configured():
-    _set_extra({APP_ID_KEY: APP_ID, APP_SECRET_KEY: APP_SECRET, AUTO_CREATE_KEY: True})
-    login_limiter.reset()
+    _set_extra({APP_ID_KEY: APP_ID, APP_SECRET_KEY: APP_SECRET, AUTO_CREATE_KEY: True, CONFIRM_EMAIL_KEY: True})
+    _reset_limits()
     yield
-    _set_extra({APP_ID_KEY: None, APP_SECRET_KEY: None, AUTO_CREATE_KEY: None})
+    _set_extra({APP_ID_KEY: None, APP_SECRET_KEY: None, AUTO_CREATE_KEY: None, CONFIRM_EMAIL_KEY: None})
     app.dependency_overrides.pop(get_oauth_client, None)
-    login_limiter.reset()
+    _reset_limits()
 
 
-def _use_profile(profile: FacebookProfile, fail: bool = False) -> None:
-    app.dependency_overrides[get_oauth_client] = lambda: FakeOAuthClient(profile, fail=fail)
+def _use_profile(profile: FacebookProfile, fail: bool = False) -> "FakeOAuthClient":
+    client = FakeOAuthClient(profile, fail=fail)
+    app.dependency_overrides[get_oauth_client] = lambda: client
+    return client
 
 
 def _unique_email(prefix: str = "fb") -> str:
@@ -154,7 +169,7 @@ def test_signed_request_valid_payload_is_returned():
     make_signed_request({"algorithm": "HMAC-SHA1", "user_id": "42"}),
     make_signed_request({"algorithm": "HMAC-SHA256"}),
     make_signed_request(["not", "an", "object"]),  # type: ignore[arg-type]
-])
+], ids=["empty", "no-dot", "two-dots", "no-signature", "no-payload", "wrong-secret", "algorithm", "no-user", "not-object"])
 def test_signed_request_rejects_tampered_or_malformed(raw):
     with pytest.raises(SignedRequestError):
         parse_signed_request(raw, APP_SECRET)
@@ -198,7 +213,8 @@ def test_safe_next_path(candidate, expected):
 def test_state_round_trip_returns_next_path():
     codec = OAuthStateCodec()
     issued = codec.issue("/account")
-    assert codec.verify(issued.cookie, issued.state) == "/account"
+    verified = codec.verify(issued.cookie, issued.state)
+    assert verified.next_path == "/account" and pkce_challenge(verified.code_verifier) == issued.code_challenge
 
 
 def test_state_mismatch_and_missing_cookie_are_rejected():
@@ -232,8 +248,12 @@ def test_flow_tokens_expire():
 # ---------- account rules ----------
 
 class _Identities:
-    def __init__(self, links: Dict[str, int]):
+    def __init__(self, links: Dict[str, int], stamps: Optional[Dict[str, str]] = None):
         self.links = links
+        self.stamps = {facebook_id: "current" for facebook_id in links} if stamps is None else stamps
+
+    def credential_stamp_of(self, facebook_id: str) -> Optional[str]:
+        return self.stamps.get(facebook_id)
 
     def user_id_for(self, facebook_id: str) -> Optional[int]:
         return self.links.get(facebook_id)
@@ -247,6 +267,9 @@ class _User:
 class _Accounts:
     def __init__(self, *users: _User):
         self.users = {u.id: u for u in users}
+
+    def credential_stamp(self, user: Any) -> str:
+        return "current"
 
     def get(self, user_id: int) -> Any:
         return self.users.get(user_id)
@@ -413,7 +436,8 @@ def test_config_never_exposes_the_secret(configured):
     assert APP_SECRET not in json.dumps(body)
 
 
-def test_completed_signup_is_a_verified_customer_signed_in_without_duplicates(configured):
+def test_completed_signup_signs_in_without_duplicates_when_facebook_email_is_trusted(configured):
+    _set_extra({CONFIRM_EMAIL_KEY: False})
     email = _unique_email()
     facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
     _use_profile(FacebookProfile(facebook_id, email, "Ada", "Lovelace"))
@@ -511,13 +535,13 @@ def test_two_factor_accounts_still_need_their_code(configured):
     user_id = _create_user(email, two_factor=True)
     facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
     with TestingSessionLocal() as db:
-        db.add(MetaLoginIdentityORM(facebook_id=facebook_id, user_id=user_id))
+        db.add(MetaLoginIdentityORM(facebook_id=facebook_id, user_id=user_id))  # unstamped, same email
         db.commit()
     _use_profile(FacebookProfile(facebook_id, email))
 
     response = _login_round_trip(TestClient(app))
     fragment = _fragment(response)
-    assert fragment["meta_login"] == "two_factor" and fragment["pre_auth"]
+    assert fragment == {"meta_login": "two_factor"}  # the pre-auth token stays in an HttpOnly cookie
     assert CUSTOMER_TOKEN_COOKIE not in response.cookies
 
 
@@ -604,7 +628,7 @@ def test_signup_stays_disabled_until_the_missing_data_is_provided(configured):
 
     done = http.post(f"{API}/profile", json={**VALID_PROFILE, "password": PASSWORD})
     assert done.status_code == 200, done.text
-    assert done.json() == {"status": "session", "next": "/account"}
+    assert done.json() == {"status": "session", "next": "/account", "confirm_email": True}
     assert CUSTOMER_TOKEN_COOKIE in done.cookies
     active, tax_id, pending = _account(facebook_id)
     assert active and tax_id and tax_id != VALID_PROFILE["tax_id"] and pending == 0
@@ -656,3 +680,273 @@ def test_stale_signups_are_deleted_after_the_retention_period(configured):
 
 def test_plugin_declares_the_purge_job():
     assert [job.name for job in MetaLoginPlugin().get_background_jobs()] == ["meta-login-stale-signups-purge"]
+
+
+def _completed_account(facebook_id: str, email: Optional[str] = None) -> int:
+    _use_profile(FacebookProfile(facebook_id, email or _unique_email(), "Ada", "Lovelace"))
+    http = TestClient(app)
+    _login_round_trip(http)
+    assert http.post(f"{API}/profile", json=VALID_PROFILE).status_code == 200
+    return _linked_user_id(facebook_id)
+
+
+@pytest.fixture
+def sqlite_without_foreign_keys():
+    from sqlalchemy import event
+    from tests.conftest import test_engine
+
+    def off(connection, *_):
+        connection.execute("PRAGMA foreign_keys = OFF")
+
+    event.listen(test_engine, "checkout", off)
+    yield
+    event.remove(test_engine, "checkout", off)
+
+
+def test_deleting_an_account_removes_its_facebook_link(configured, sqlite_without_foreign_keys):
+    from app.controllers.user import UserController
+
+    facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
+    user_id = _completed_account(facebook_id)
+    with TestingSessionLocal() as db:
+        UserController(db=db).delete(user_id)
+    assert _linked_user_id(facebook_id) is None
+
+
+@pytest.mark.parametrize("stamps,email,expected", [
+    ({"fb-1": "old"}, "ada@example.com", ResolutionKind.LINK_REQUIRED),
+    ({}, "ada@example.com", ResolutionKind.SIGN_IN),
+    ({}, "someone@else.com", ResolutionKind.LINK_REQUIRED),
+])
+def test_voided_or_unstamped_links(stamps, email, expected):
+    resolver = AccountResolver(_Identities({"fb-1": 1}, stamps), _Accounts(_User(1, "ada@example.com")), _Pending())
+    assert resolver.resolve(FacebookProfile("fb-1", email)).kind is expected
+
+
+@pytest.mark.parametrize("field", ["password", "email"])
+def test_changing_password_or_email_voids_the_link_until_confirmed(configured, field):
+    facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
+    user_id = _completed_account(facebook_id)
+    with TestingSessionLocal() as db:
+        user = db.get(UserORM, user_id)
+        if field == "password":
+            user.password = get_password_hasher().hash(PASSWORD)
+        else:
+            user.password, user.email = get_password_hasher().hash(PASSWORD), _unique_email("moved")
+        db.commit()
+    http = TestClient(app)
+    response = _login_round_trip(http)
+    assert _fragment(response)["meta_login"] == "link_required"
+    assert CUSTOMER_TOKEN_COOKIE not in response.cookies
+    assert http.post(f"{API}/link", json={"password": PASSWORD}).json()["status"] == "session"
+    assert _fragment(_login_round_trip(TestClient(app)))["meta_login"] == "session"
+
+
+def test_customer_can_unlink_facebook(configured):
+    from tests.conftest import make_auth_headers
+
+    facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
+    user_id = _completed_account(facebook_id)
+    assert TestClient(app).get(f"{API}/account").status_code == 401
+    http = TestClient(app, headers=make_auth_headers("customer", user_id=user_id))
+    assert http.get(f"{API}/account").json() == {"linked": True}
+    assert http.delete(f"{API}/account").json() == {"linked": False}
+    assert _linked_user_id(facebook_id) is None
+
+
+def test_account_page_offers_to_unlink():
+    from app.core.plugin_contracts import STOREFRONT_PROFILE_HOOK
+
+    assert MetaLoginPlugin().get_storefront_hooks()[STOREFRONT_PROFILE_HOOK] == ["meta_login/templates/profile_hook.jinja2"]
+
+
+def _totp_account(email: str) -> str:
+    """Give the account a real TOTP secret; returns it."""
+    from app.core.security.crypto import encrypt_field
+    from app.core.totp import generate_totp_secret
+
+    secret = generate_totp_secret()
+    with TestingSessionLocal() as db:
+        user = db.query(UserORM).filter_by(email=email).one()
+        user.totp_secret = encrypt_field(secret)
+        db.commit()
+    return secret
+
+
+@pytest.fixture
+def sent_emails(monkeypatch):
+    from app.services.email.models import EmailResult
+
+    sent = []
+
+    class _Service:
+        def send(self, message):
+            sent.append(message)
+            return EmailResult(success=True)
+
+    monkeypatch.setattr("app.plugins.meta_login.core_adapter.get_email_service", lambda db=None: _Service())
+    return sent
+
+
+def test_link_waits_for_the_second_factor_and_warns_the_owner(configured, sent_emails):
+    from app.core.totp import get_totp_code
+    from app.db.models import AuditLogORM
+
+    email = _unique_email("tfa-link")
+    user_id = _create_user(email, two_factor=True)
+    secret = _totp_account(email)
+    facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
+    _use_profile(FacebookProfile(facebook_id, email))
+    http = TestClient(app)
+    _login_round_trip(http)
+
+    step = http.post(f"{API}/link", json={"password": PASSWORD})
+    assert step.json() == {"status": "two_factor", "next": "/account"}
+    assert _linked_user_id(facebook_id) is None and not sent_emails
+
+    assert http.post(f"{API}/two-factor", json={"code": "000000x"}).status_code == 400
+    assert _linked_user_id(facebook_id) is None
+    done = http.post(f"{API}/two-factor", json={"code": get_totp_code(secret)})
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "session" and CUSTOMER_TOKEN_COOKIE in done.cookies
+    assert _linked_user_id(facebook_id) == user_id
+    assert [m.to for m in sent_emails] == [email]
+    with TestingSessionLocal() as db:
+        assert db.query(AuditLogORM).filter_by(user_id=user_id, action="meta_login.link").count() == 1
+
+
+def test_second_factor_without_a_pending_sign_in_is_rejected(configured):
+    assert TestClient(app).post(f"{API}/two-factor", json={"code": "123456"}).status_code == 410
+
+
+def test_new_signups_must_confirm_their_email_before_ordering(configured):
+    facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
+    user_id = _completed_account(facebook_id)
+    with TestingSessionLocal() as db:
+        user = db.get(UserORM, user_id)
+        assert user.is_active and user.email_verified_at is None
+        assert user.email_verification_token and user.email_verification_pending_since
+    assert _fragment(_login_round_trip(TestClient(app)))["meta_login"] == "session"
+
+
+def test_staff_can_block_a_pending_signup(configured):
+    from app.controllers.user import UserController
+    from app.schemas.user import UserUpdate
+
+    facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
+    _use_profile(FacebookProfile(facebook_id, _unique_email()))
+    http = TestClient(app)
+    _login_round_trip(http)
+    with TestingSessionLocal() as db:
+        UserController(db=db).update(_linked_user_id(facebook_id), UserUpdate(is_active=False), require_current_password=False)
+    assert http.post(f"{API}/profile", json=VALID_PROFILE).status_code == 410
+    assert _fragment(_login_round_trip(TestClient(app))) == {"meta_login": "refused", "reason": "account_not_allowed"}
+
+
+def test_login_round_trips_are_rate_limited(configured):
+    _use_profile(FacebookProfile("fb-rate", _unique_email()), fail=True)
+    http = TestClient(app)
+    codes = [http.get(f"{API}/start", follow_redirects=False).status_code for _ in range(flow_limiter.current_limit + 1)]
+    assert codes[0] == 303 and codes[-1] == 429
+
+
+def test_graph_client_closes_only_its_own_connections():
+    config = MetaLoginConfig(app_id=APP_ID, app_secret=APP_SECRET)
+    own, shared = FacebookGraphClient(config), httpx.Client()
+    own.close()
+    FacebookGraphClient(config, http=shared).close()
+    assert own._http.is_closed and not shared.is_closed
+
+
+@pytest.mark.parametrize("age", [None, "text", 7200, -3600])
+def test_signed_request_rejects_stale_or_undated_payloads(age):
+    issued_at = int(time.time()) - age if isinstance(age, int) else age
+    raw = make_signed_request({"algorithm": "HMAC-SHA256", "user_id": "42", "issued_at": issued_at})
+    with pytest.raises(SignedRequestError):
+        parse_signed_request(raw, APP_SECRET)
+
+
+def test_replayed_privacy_requests_change_nothing(configured):
+    from app.plugins.meta_login.models import MetaDeletionRequestORM
+
+    facebook_id = f"fb-{uuid.uuid4().hex[:8]}"
+    signed = make_signed_request({"algorithm": "HMAC-SHA256", "user_id": facebook_id, "issued_at": int(time.time()) - 60})
+    http = TestClient(app)
+    codes = {http.post(f"{API}/data-deletion", data={"signed_request": signed}).json()["confirmation_code"] for _ in range(3)}
+    assert len(codes) == 1
+    with TestingSessionLocal() as db:
+        assert db.query(MetaDeletionRequestORM).filter_by(confirmation_code=codes.pop()).count() == 1
+
+    _completed_account(facebook_id)  # linked again after the request was issued
+    assert http.post(f"{API}/deauthorize", data={"signed_request": signed}).status_code == 200
+    assert _linked_user_id(facebook_id) is not None
+
+
+def test_the_code_is_exchanged_with_its_pkce_verifier_and_the_callback_works_once(configured):
+    client = _use_profile(FacebookProfile(f"fb-{uuid.uuid4().hex[:8]}", _unique_email()))
+    http = TestClient(app)
+    start = http.get(f"{API}/start", follow_redirects=False)
+    state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+    cookie = http.cookies.get("zenshop_meta_login_state")
+    params = {"code": "c", "state": state}
+    assert _fragment(http.get(f"{API}/callback", params=params, follow_redirects=False))["meta_login"] == "profile_required"
+    assert pkce_challenge(client.code_verifier) == client.code_challenge
+    replay = TestClient(app, cookies={"zenshop_meta_login_state": cookie})
+    assert _fragment(replay.get(f"{API}/callback", params=params, follow_redirects=False))["reason"] == "expired"
+
+
+def test_a_pending_link_is_used_once(configured):
+    email = _unique_email("once")
+    _create_user(email)
+    _use_profile(FacebookProfile(f"fb-{uuid.uuid4().hex[:8]}", email))
+    http = TestClient(app)
+    _login_round_trip(http)
+    cookie = http.cookies.get("zenshop_meta_login_link")
+    assert http.post(f"{API}/link", json={"password": PASSWORD}).status_code == 200
+    replay = TestClient(app, cookies={"zenshop_meta_login_link": cookie})
+    assert replay.post(f"{API}/link", json={"password": PASSWORD}).status_code == 400
+
+
+def test_link_asks_for_the_captcha_on_the_plugin_page(configured):
+    from types import SimpleNamespace
+    from app.core.exceptions import DomainValidationError
+    from app.routes.captcha import get_captcha_service
+
+    class _Captcha:
+        def widget_for(self, action):
+            return SimpleNamespace()
+
+        def verify(self, action, token, remote_ip=None):
+            if token != "solved":
+                raise DomainValidationError("captcha")
+
+    app.dependency_overrides[get_captcha_service] = lambda: _Captcha()
+    try:
+        email = _unique_email("captcha")
+        _create_user(email)
+        _use_profile(FacebookProfile(f"fb-{uuid.uuid4().hex[:8]}", email))
+        http = TestClient(app)
+        assert _login_round_trip(http).headers["location"] == f"{API}/link-page"
+        page = http.get(f"{API}/link-page")
+        assert page.status_code == 200 and 'id="metaLinkForm"' in page.text
+        assert http.post(f"{API}/link", json={"password": PASSWORD}).status_code == 400
+        solved = http.post(f"{API}/link", json={"password": PASSWORD}, headers={"X-Captcha-Token": "solved"})
+        assert solved.status_code == 200, solved.text
+    finally:
+        app.dependency_overrides.pop(get_captcha_service, None)
+
+
+def test_graph_secrets_never_reach_the_request_log(caplog):
+    import logging
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/oauth/access_token"):
+            return httpx.Response(200, json={"access_token": "USERTOKEN123"})
+        return httpx.Response(200, json={"data": {"is_valid": True, "app_id": APP_ID}})
+
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        _graph_client(handler).exchange_code("SECRETCODE123", "https://shop/cb", "VERIFIER123")
+    text = "\n".join(caplog.messages)
+    assert "graph.facebook.com" in text
+    for secret in (APP_SECRET, "SECRETCODE123", "USERTOKEN123", "VERIFIER123"):
+        assert secret not in text

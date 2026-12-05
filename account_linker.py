@@ -2,6 +2,7 @@
 
 1. Identity already linked -> sign in to that account (storefront customers only).
 2. Facebook gave no email -> ask the customer to grant it.
+   A password or email change voids the link: the password of that account confirms it again.
 3. Email of an existing account -> never link automatically: the customer confirms with the password.
 4. Unknown email -> create a customer account, when the store allows it.
 An account created through Facebook and still waiting for its missing data goes back to that step.
@@ -46,6 +47,8 @@ class Resolution:
 class IIdentityLookup(Protocol):
     def user_id_for(self, facebook_id: str) -> Optional[int]: ...
 
+    def credential_stamp_of(self, facebook_id: str) -> Optional[str]: ...
+
 
 class IPendingProfileLookup(Protocol):
     def is_pending(self, user_id: int) -> bool: ...
@@ -59,6 +62,8 @@ class IAccountDirectory(Protocol):
     def is_active_customer(self, user: Any) -> bool: ...
 
     def is_customer(self, user: Any) -> bool: ...
+
+    def credential_stamp(self, user: Any) -> str: ...
 
 
 class AccountResolver:
@@ -79,7 +84,8 @@ class AccountResolver:
         if linked_id is not None:
             user = self._accounts.get(linked_id)
             if user is not None:
-                return self._existing(user, ResolutionKind.SIGN_IN)
+                trusted = self._link_still_valid(profile, user)
+                return self._existing(user, ResolutionKind.SIGN_IN if trusted else ResolutionKind.LINK_REQUIRED)
 
         email = profile.normalized_email
         if not email or "@" not in email:
@@ -92,6 +98,12 @@ class AccountResolver:
         if not self._auto_create:
             return Resolution(ResolutionKind.REFUSED, reason="signup_disabled")
         return Resolution(ResolutionKind.CREATE)
+
+    def _link_still_valid(self, profile: FacebookProfile, user: Any) -> bool:
+        stamp = self._identities.credential_stamp_of(profile.id)
+        if stamp is None:  # linked before stamps existed: trusted only while the emails agree
+            return bool(profile.normalized_email) and profile.normalized_email == normalize_email(user.email)
+        return stamp == self._accounts.credential_stamp(user)
 
     def _existing(self, user: Any, when_active: ResolutionKind) -> Resolution:
         if self._accounts.is_active_customer(user):

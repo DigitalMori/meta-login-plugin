@@ -16,6 +16,8 @@ class MetaLoginIdentityORM(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
     created_at = Column(DateTime, nullable=False, default=utc_now)
     last_login_at = Column(DateTime, nullable=True)
+    # Fingerprint of the account credentials when linked: a password or email change voids the link.
+    credential_stamp = Column(String(64), nullable=True)
 
 
 class MetaLoginPendingProfileORM(Base):
